@@ -2,12 +2,21 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { 
   Printer, ArrowUpRight, ArrowDownLeft, ArrowUpCircle,
   Boxes, FileCheck, CheckCircle2, XCircle, AlertTriangle,
-  ChevronDown, ChevronRight, Layers, FileText, ReceiptText, Filter, Crown, Lock
+  ChevronDown, ChevronRight, Layers, FileText, ReceiptText, Filter, Crown, Lock, Share2
 } from 'lucide-react';
 import Modal from '../components/Modal';
-import DateFilter from '../components/DateFilter';
-import ExportModal from '../components/ExportModal';
+import DateFilter, { type DateFilterMeta } from '../components/DateFilter';
+import DateRangeFilter, {
+  getCurrentMonthRange,
+  computeDateRangeMeta,
+  type DateRangeMeta
+} from '../components/DateRangeFilter';
+import ExportModal, { type ExportFormatType, type MasterZipOptionConfig } from '../components/ExportModal';
 import PartyLedgerPrintModal from '../components/PartyLedgerPrintModal';
+import ShareModal, { type ShareModalPayload } from '../components/ShareModal';
+import { buildDocumentShareMessage, buildLedgerShareMessage } from '../utils/whatsappShare';
+import { generateInvoicePdfFile, generatePartyLedgerPdfFile } from '../utils/sharePdfGenerator';
+import { buildPartyLedgerComputation } from '../components/PartyLedgerDocument';
 import { 
   ReportsEngineShell, 
   ReportViewHeader, 
@@ -19,9 +28,15 @@ import {
 import { 
   getActiveCompanyId, formatDate, formatCurrency, 
   normalizeBill, isTransactionForParty, getEffectiveCompanyInfo, isRejectedRecord, getLinkedPaymentStatus,
-  sortTransactionsNewestFirst, compareTransactionsNewestFirst
+  sortTransactionsNewestFirst, compareTransactionsNewestFirst, getAppSettings
 } from '../utils/helpers';
 import { exportToExcel, exportToCSV, triggerPrint } from '../utils/exportHelper';
+import { loadInvoiceTheme } from '../utils/invoiceTheme';
+import {
+  generateSalesInvoicesMasterZip,
+  generatePartyLedgersMasterZip,
+  type MasterZipProgress
+} from '../utils/masterZipExport';
 import { supabase } from '../lib/supabase';
 import { useSecurityDemo } from '../context/SecurityDemoContext';
 import { useLicense } from '../context/LicenseContext';
@@ -52,6 +67,30 @@ const Reports: React.FC = () => {
     startDate: null, 
     endDate: null 
   });
+  const [dateFilterMeta, setDateFilterMeta] = useState<DateFilterMeta>(() => {
+    const now = new Date();
+    const mIdx = now.getMonth();
+    const y = now.getFullYear();
+    const fyStart = mIdx < 3 ? y - 1 : y;
+    const months = [
+      'January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December'
+    ];
+    return {
+      startDate: null,
+      endDate: null,
+      monthLabel: months[mIdx],
+      financialYearShort: `${fyStart}-${String(fyStart + 1).slice(-2)}`,
+      selectedMonth: 'This Month',
+      selectedYear: 'This Year'
+    };
+  });
+  const [partyFromDate, setPartyFromDate] = useState<string>(() => getCurrentMonthRange().startDate);
+  const [partyToDate, setPartyToDate] = useState<string>(() => getCurrentMonthRange().endDate);
+  const [partyRangeMeta, setPartyRangeMeta] = useState<DateRangeMeta>(() => {
+    const init = getCurrentMonthRange();
+    return computeDateRangeMeta(init.startDate, init.endDate);
+  });
   const [searchQuery, setSearchQuery] = useState('');
 
   // Party Ledgers specific state
@@ -68,7 +107,10 @@ const Reports: React.FC = () => {
 
   // Export Modal
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+  const [masterZipProgress, setMasterZipProgress] = useState<MasterZipProgress | null>(null);
+  const [masterZipError, setMasterZipError] = useState<string | null>(null);
   const [isPartyLedgerPrintOpen, setIsPartyLedgerPrintOpen] = useState(false);
+  const [sharePayload, setSharePayload] = useState<ShareModalPayload | null>(null);
   const [premiumNotice, setPremiumNotice] = useState<{ isOpen: boolean; title: string; edition: string }>({
     isOpen: false,
     title: '',
@@ -76,6 +118,12 @@ const Reports: React.FC = () => {
   });
 
   const cid = getActiveCompanyId();
+
+  const findPartyByName = (name?: string) => {
+    if (!name) return undefined;
+    const target = name.trim().toLowerCase();
+    return parties.find((p: any) => p.name?.trim().toLowerCase() === target);
+  };
 
   // Load all necessary company records
   const loadData = async (options?: { silent?: boolean }) => {
@@ -388,190 +436,15 @@ const Reports: React.FC = () => {
     return { totalReceivablesDr, totalPayablesCr };
   }, [filteredPartiesList, partyBalances]);
 
-  // Detailed Ledger Calculation for the Selected Party
+  // Detailed Ledger Calculation for the Selected Party (scoped to selected month with carried-forward opening balance)
   const selectedPartyLedger = useMemo(() => {
-    if (!selectedParty) return { rows: [], totalDebit: 0, totalCredit: 0, finalBalance: 0 };
-
-    const isDebtor = selectedParty.party_type === 'customer' || selectedParty.is_customer === true;
-    const openingBalanceVal = Number(selectedParty.balance) || 0;
-    let runningBalance = isDebtor ? openingBalanceVal : -openingBalanceVal;
-
-    const rows: any[] = [];
-
-    // Opening Balance Row
-    rows.push({
-      date: '-',
-      transaction: 'Opening Balance',
-      referenceNumber: '-',
-      debit: openingBalanceVal !== 0 ? (isDebtor ? openingBalanceVal : 0) : 0,
-      credit: openingBalanceVal !== 0 ? (isDebtor ? 0 : openingBalanceVal) : 0,
-      balance: runningBalance
+    return buildPartyLedgerComputation({
+      party: selectedParty,
+      salesData,
+      purchaseData,
+      dateRange
     });
-
-    const allNormalized = [
-      ...(purchaseData || []).map((b: any) => ({ ...normalizeBill(b), source: 'purchase_bills' })),
-      ...(salesData || []).map((s: any) => ({ ...normalizeBill(s), source: 'sales_invoices' }))
-    ].filter(Boolean);
-
-    const partyTransactions = allNormalized.filter((v: any) => isTransactionForParty(v, selectedParty));
-
-    interface LedgerEvent {
-      date: string;
-      transaction: string;
-      referenceNumber: string;
-      debit: number;
-      credit: number;
-      sortTime: number;
-    }
-
-    const events: LedgerEvent[] = [];
-
-    partyTransactions.forEach((t: any) => {
-      if (isRejectedRecord(t)) return;
-      const amount = Number(t.grand_total) || 0;
-      const docNo = t.invoice_number || t.bill_number || t.challan_number || '-';
-      const tDate = t.date || '';
-      const sortTime = tDate ? new Date(tDate).getTime() : 0;
-
-      const isPaymentVoucher = t.items_raw?.is_payment_voucher === true || 
-                               t.items?.is_payment_voucher === true ||
-                               t.voucher_type === 'Receipt' || 
-                               t.voucher_type === 'Payment' ||
-                               t.items_raw?.voucher_type === 'Receipt' || 
-                               t.items_raw?.voucher_type === 'Payment';
-
-      const isReceipt = isPaymentVoucher && (
-        t.items_raw?.voucher_type === 'Receipt' || 
-        t.voucher_type === 'Receipt' || 
-        t.source === 'sales_invoices' ||
-        t.type === 'Sale' ||
-        (t.invoice_number && t.invoice_number.startsWith('REC-'))
-      );
-
-      const isSale = !isPaymentVoucher && (t.type === 'Sale' || t.source === 'sales_invoices');
-
-      if (isPaymentVoucher) {
-        // Standalone Payment or Receipt Voucher
-        const pDetailsRaw = t.items_raw?.payment_details || t.payment_details;
-        const payments = Array.isArray(pDetailsRaw) ? pDetailsRaw : (pDetailsRaw ? [pDetailsRaw] : [{
-          payment_amount: amount,
-          payment_date: tDate,
-          payment_method: 'Cash'
-        }]);
-
-        payments.forEach((p: any) => {
-          const pAmount = Number(p.payment_amount) || amount;
-          const pDate = p.payment_date || tDate;
-          const pTime = pDate ? new Date(pDate).getTime() : sortTime;
-
-          if (isReceipt) {
-            // Receipt: Customer paid -> Credits the party
-            events.push({
-              date: pDate,
-              transaction: 'Receipt',
-              referenceNumber: docNo,
-              debit: 0,
-              credit: pAmount,
-              sortTime: pTime
-            });
-          } else {
-            // Payment: We paid supplier -> Debits the party
-            events.push({
-              date: pDate,
-              transaction: 'Payment',
-              referenceNumber: docNo,
-              debit: pAmount,
-              credit: 0,
-              sortTime: pTime
-            });
-          }
-        });
-      } else {
-        // Sales Invoice or Purchase Bill
-        if (isSale) {
-          // Sales: Debits the party
-          events.push({
-            date: tDate,
-            transaction: 'Sales Invoice',
-            referenceNumber: docNo,
-            debit: amount,
-            credit: 0,
-            sortTime
-          });
-        } else {
-          // Purchase: Credits the party
-          events.push({
-            date: tDate,
-            transaction: 'Purchase Bill',
-            referenceNumber: docNo,
-            debit: 0,
-            credit: amount,
-            sortTime
-          });
-        }
-
-        // Embed any payments recorded directly on invoice/bill
-        const pDetailsRaw = t.items_raw?.payment_details || t.payment_details;
-        if (pDetailsRaw) {
-          const pArray = Array.isArray(pDetailsRaw) ? pDetailsRaw : [pDetailsRaw];
-          pArray.forEach((p: any) => {
-            const pAmount = Number(p.payment_amount) || 0;
-            if (pAmount > 0) {
-              const pDate = p.payment_date || tDate;
-              const pTime = pDate ? new Date(pDate).getTime() : sortTime;
-              if (isSale) {
-                events.push({
-                  date: pDate,
-                  transaction: 'Receipt',
-                  referenceNumber: docNo !== '-' ? `Ref: ${docNo}` : 'Receipt',
-                  debit: 0,
-                  credit: pAmount,
-                  sortTime: pTime + 1
-                });
-              } else {
-                events.push({
-                  date: pDate,
-                  transaction: 'Payment',
-                  referenceNumber: docNo !== '-' ? `Ref: ${docNo}` : 'Payment',
-                  debit: pAmount,
-                  credit: 0,
-                  sortTime: pTime + 1
-                });
-              }
-            }
-          });
-        }
-      }
-    });
-
-    // Sort chronologically
-    events.sort((a, b) => a.sortTime - b.sortTime);
-
-    let totalDebit = rows[0].debit;
-    let totalCredit = rows[0].credit;
-
-    events.forEach(evt => {
-      runningBalance += (evt.debit - evt.credit);
-      totalDebit += evt.debit;
-      totalCredit += evt.credit;
-
-      rows.push({
-        date: evt.date ? formatDate(evt.date) : '-',
-        transaction: evt.transaction,
-        referenceNumber: evt.referenceNumber,
-        debit: evt.debit,
-        credit: evt.credit,
-        balance: runningBalance
-      });
-    });
-
-    return {
-      rows,
-      totalDebit,
-      totalCredit,
-      finalBalance: runningBalance
-    };
-  }, [selectedParty, salesData, purchaseData]);
+  }, [selectedParty, salesData, purchaseData, dateRange]);
 
   // 6. GSTR Summary calculation
   const gstrSummary = useMemo(() => {
@@ -1146,10 +1019,166 @@ const Reports: React.FC = () => {
     documentsIssuedData
   ]);
 
-  const handleExport = async (type: 'excel' | 'csv' | 'pdf') => {
+  const activeLedgerPartiesCount = useMemo(() => {
+    if (activeTab !== 'Party Ledgers') return 0;
+    const baseParties = filteredPartiesList.length > 0 ? filteredPartiesList : parties;
+    return baseParties.filter(
+      (party: any) =>
+        buildPartyLedgerComputation({
+          party,
+          salesData,
+          purchaseData,
+          dateRange
+        }).hasTransactions
+    ).length;
+  }, [activeTab, filteredPartiesList, parties, salesData, purchaseData, dateRange]);
+
+  const masterZipOption = useMemo<MasterZipOptionConfig>(() => {
+    const rawFyShort =
+      activeTab === 'Party Ledgers'
+        ? partyRangeMeta.financialYearShort || '2026-27'
+        : dateFilterMeta.financialYearShort || '2026-27';
+    const fyParts = rawFyShort.split('-');
+    const fyCompact =
+      fyParts.length === 2 ? `${fyParts[0].slice(-2)}-${fyParts[1].slice(-2)}` : rawFyShort;
+
+    if (activeTab === 'Sales Register') {
+      const monthLabel = dateFilterMeta.monthLabel || 'All Months';
+      const hasSpecificMonth = Boolean(monthLabel && monthLabel !== 'All Months');
+      const validCount = filteredSalesRegister.filter(
+        (s: any) => !isRejectedRecord(s) && s.status !== 'Rejected'
+      ).length;
+
+      return {
+        visible: true,
+        enabled: validCount > 0,
+        title: 'Master ZIP - PDFs of each Invoices',
+        description:
+          validCount > 0
+            ? hasSpecificMonth
+              ? `Export ${monthLabel} ${fyCompact} month's ZIP included the PDFs of each invoices`
+              : `Export ${fyCompact} FY ZIP included the PDFs of each invoices`
+            : 'No valid sales invoices in the selected period.',
+        disabledReason:
+          validCount === 0 ? 'No valid sales invoices in the selected period.' : undefined
+      };
+    }
+
+    if (activeTab === 'Party Ledgers') {
+      const targetCount = activeLedgerPartiesCount;
+      const monthName = partyRangeMeta.monthNameIfFullMonth;
+
+      return {
+        visible: true,
+        enabled: targetCount > 0,
+        title: 'Master ZIP - PDFs of each Invoices',
+        description:
+          targetCount > 0
+            ? monthName
+              ? `Export ${monthName} ${fyCompact} month's ZIP included the PDFs of each party ledgers (${targetCount} active)`
+              : `Export ${partyRangeMeta.rangeLabel} ZIP included the PDFs of each party ledgers (${targetCount} active)`
+            : 'No parties have ledger transactions in the selected date range.',
+        disabledReason:
+          targetCount === 0
+            ? 'No parties have ledger transactions in the selected date range.'
+            : undefined
+      };
+    }
+
+    return {
+      visible: true,
+      enabled: false,
+      title: 'Master ZIP - PDFs of each Invoices',
+      description: 'Export printable PDFs bundled inside a monthly ZIP folder.',
+      disabledReason: 'Available for Sales Register and Party Ledgers'
+    };
+  }, [
+    activeTab,
+    dateFilterMeta,
+    partyRangeMeta,
+    filteredSalesRegister,
+    activeLedgerPartiesCount
+  ]);
+
+  const handleExport = async (type: ExportFormatType) => {
     if (activeTab === 'GSTR Summary' && !hasEntitlement('gstrReports')) return;
     if (activeTab === 'HSN Summary' && !hasEntitlement('hsnSummary')) return;
-    if (!currentExportData.length || !companyInfo) return;
+    if (!companyInfo) return;
+
+    if (type === 'master_zip') {
+      setMasterZipError(null);
+
+      try {
+        if (activeTab === 'Sales Register') {
+          const fyShort = dateFilterMeta.financialYearShort || '2026-27';
+          const monthLabel = dateFilterMeta.monthLabel || 'All Months';
+
+          let resolvedPartner: any = null;
+          const settings = getAppSettings();
+          const partnerId = settings.partnerCompanyId || companyInfo?.partner_company_id;
+          if (partnerId) {
+            const { data: pComp } = await supabase
+              .from('companies')
+              .select('*')
+              .eq('id', partnerId)
+              .maybeSingle();
+            if (pComp && pComp.gstin) {
+              resolvedPartner = pComp;
+            }
+          }
+          if (!resolvedPartner && settings.partnerCompanyGstin) {
+            resolvedPartner = {
+              id: settings.partnerCompanyId,
+              name: settings.partnerCompanyName,
+              gstin: settings.partnerCompanyGstin,
+              address: settings.partnerCompanyAddress
+            };
+          }
+
+          const theme = loadInvoiceTheme(cid);
+          const folderName =
+            monthLabel && monthLabel !== 'All Months'
+              ? `${monthLabel} Sales Invoices - ${fyShort}`
+              : `Sales Invoices - ${fyShort}`;
+
+          await generateSalesInvoicesMasterZip({
+            invoices: filteredSalesRegister,
+            companyInfo,
+            partnerInfo: resolvedPartner,
+            parties,
+            theme,
+            folderName,
+            financialYear: fyShort,
+            onProgress: setMasterZipProgress
+          });
+          setIsExportModalOpen(false);
+        } else if (activeTab === 'Party Ledgers') {
+          const fyShort = partyRangeMeta.financialYearShort || '2026-27';
+          const targetParties = filteredPartiesList.length > 0 ? filteredPartiesList : parties;
+          const folderName = `Party Ledgers - ${fyShort}`;
+
+          await generatePartyLedgersMasterZip({
+            parties: targetParties,
+            salesData,
+            purchaseData,
+            companyInfo,
+            dateRange,
+            folderName,
+            financialYear: fyShort,
+            onProgress: setMasterZipProgress
+          });
+          setIsExportModalOpen(false);
+        }
+      } catch (err: any) {
+        console.error('Master ZIP export failed:', err);
+        setMasterZipError(err?.message || 'Failed to generate Master ZIP.');
+      } finally {
+        setMasterZipProgress(null);
+      }
+      return;
+    }
+
+    if (!currentExportData.length) return;
 
     const headers = Object.keys(currentExportData[0]);
     const rows = currentExportData.map(obj => Object.values(obj));
@@ -1199,9 +1228,15 @@ const Reports: React.FC = () => {
     <>
       <ExportModal 
         isOpen={isExportModalOpen} 
-        onClose={() => setIsExportModalOpen(false)} 
+        onClose={() => {
+          setMasterZipError(null);
+          setIsExportModalOpen(false);
+        }} 
         onExport={handleExport} 
         reportName={activeTab === 'Party Ledgers' && selectedParty ? `${selectedParty.name} Ledger` : activeTab} 
+        masterZipOption={masterZipOption}
+        masterZipProgress={masterZipProgress}
+        masterZipError={masterZipError}
       />
 
       {/* PIXEL-PERFECT PARTY LEDGER PRINT & PDF MODAL */}
@@ -1212,6 +1247,12 @@ const Reports: React.FC = () => {
         companyInfo={companyInfo}
         ledgerRows={selectedPartyLedger.rows}
         dateRange={{ startDate: dateRange.startDate || undefined, endDate: dateRange.endDate || undefined }}
+      />
+
+      <ShareModal
+        isOpen={!!sharePayload}
+        onClose={() => setSharePayload(null)}
+        payload={sharePayload}
       />
 
       <ReportsEngineShell
@@ -1233,11 +1274,30 @@ const Reports: React.FC = () => {
           setSelectedParty(null);
         }}
         headerDateFilter={
-          activeTab !== 'Party Ledgers' ? (
-            <DateFilter onFilterChange={setDateRange} />
-          ) : undefined
+          activeTab === 'Party Ledgers' ? (
+            <DateRangeFilter
+              startDate={partyFromDate}
+              endDate={partyToDate}
+              onChange={(range, meta) => {
+                setPartyFromDate(range.startDate);
+                setPartyToDate(range.endDate);
+                setPartyRangeMeta(meta);
+                setDateRange({
+                  startDate: range.startDate || null,
+                  endDate: range.endDate || null
+                });
+              }}
+            />
+          ) : (
+            <DateFilter onFilterChange={setDateRange} onFilterMetaChange={setDateFilterMeta} />
+          )
         }
-        onExportClick={() => verifyAction('Export Statement', () => setIsExportModalOpen(true))}
+        onExportClick={() =>
+          verifyAction('Export Statement', () => {
+            setMasterZipError(null);
+            setIsExportModalOpen(true);
+          })
+        }
         isExportDisabled={currentExportData.length === 0}
         pendingReceivablesCount={accountsReceivables.length}
         pendingPayablesCount={accountsPayables.length}
@@ -1297,6 +1357,7 @@ const Reports: React.FC = () => {
                   <th className="py-3 px-4 text-right w-28">GST</th>
                   <th className="py-3 px-4 text-right w-36">Total Amount</th>
                   <th className="py-3 px-4 text-center w-24">Status</th>
+                  <th className="py-3 px-4 text-center w-20 print:hidden">Share</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-800 dark:text-slate-200">
@@ -1325,6 +1386,50 @@ const Reports: React.FC = () => {
                         }`}>
                           {isRejected ? 'Rejected' : (inv.status || 'Pending')}
                         </span>
+                      </td>
+                      <td className="py-3 px-4 text-center print:hidden">
+                        {!isRejected ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const partyName = inv.customer_name || inv.vendor_name || '';
+                              const matched = findPartyByName(partyName);
+                              const docNo = inv.invoice_number || inv.bill_number || '';
+                              setSharePayload({
+                                title: `Share Sales Invoice #${docNo}`,
+                                documentType: 'Sales Invoice',
+                                partyName,
+                                partyPhone: matched?.phone || '',
+                                partyId: matched?.id ?? null,
+                                defaultMessage: buildDocumentShareMessage({
+                                  documentLabel: 'Sales Invoice',
+                                  docNumber: docNo,
+                                  date: inv.date,
+                                  partyName,
+                                  taxableAmount: Number(inv.total_without_gst || 0),
+                                  gstAmount: Number(inv.total_gst || 0),
+                                  grandTotal: Number(inv.grand_total || 0),
+                                  status: inv.status || 'Pending',
+                                  outstanding: Number(inv.outstanding ?? 0),
+                                  companyName: companyInfo?.name
+                                }),
+                                generatePdfFile: () =>
+                                  generateInvoicePdfFile({
+                                    invoice: inv,
+                                    companyId: cid,
+                                    companyInfo,
+                                    parties
+                                  })
+                              });
+                            }}
+                            className="inline-flex items-center justify-center p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 transition-colors cursor-pointer"
+                            title="Share invoice on WhatsApp"
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <span className="text-slate-300 dark:text-slate-700">—</span>
+                        )}
                       </td>
                     </tr>
                   );
@@ -1411,6 +1516,7 @@ const Reports: React.FC = () => {
                   <th className="py-3 px-4 text-right w-28">GST</th>
                   <th className="py-3 px-4 text-right w-36">Total Amount</th>
                   <th className="py-3 px-4 text-center w-24">Status</th>
+                  <th className="py-3 px-4 text-center w-20 print:hidden">Share</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-800 dark:text-slate-200">
@@ -1439,6 +1545,51 @@ const Reports: React.FC = () => {
                         }`}>
                           {isRejected ? 'Rejected' : (b.status || 'Pending')}
                         </span>
+                      </td>
+                      <td className="py-3 px-4 text-center print:hidden">
+                        {!isRejected ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const partyName = b.vendor_name || b.customer_name || '';
+                              const matched = findPartyByName(partyName);
+                              const docNo = b.bill_number || b.invoice_number || '';
+                              setSharePayload({
+                                title: `Share Purchase Bill #${docNo}`,
+                                documentType: 'Purchase Bill',
+                                partyName,
+                                partyPhone: matched?.phone || '',
+                                partyId: matched?.id ?? null,
+                                defaultMessage: buildDocumentShareMessage({
+                                  documentLabel: 'Purchase Bill',
+                                  docNumber: docNo,
+                                  date: b.date,
+                                  partyName,
+                                  taxableAmount: Number(b.total_without_gst || 0),
+                                  gstAmount: Number(b.total_gst || 0),
+                                  grandTotal: Number(b.grand_total || 0),
+                                  status: b.status || 'Pending',
+                                  outstanding: Number(b.outstanding ?? 0),
+                                  companyName: companyInfo?.name
+                                }),
+                                generatePdfFile: () =>
+                                  generateInvoicePdfFile({
+                                    invoice: b,
+                                    companyId: cid,
+                                    companyInfo,
+                                    parties,
+                                    docTitleOverride: 'Purchase Bill'
+                                  })
+                              });
+                            }}
+                            className="inline-flex items-center justify-center p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 transition-colors cursor-pointer"
+                            title="Share bill on WhatsApp"
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                          </button>
+                        ) : (
+                          <span className="text-slate-300 dark:text-slate-700">—</span>
+                        )}
                       </td>
                     </tr>
                   );
@@ -1562,6 +1713,41 @@ const Reports: React.FC = () => {
                                 partyName: inv.customer_name || inv.vendor_name || '',
                                 billId: inv.id,
                                 amount: Number(inv.outstanding ?? inv.grand_total ?? 0)
+                              });
+                            }
+                          },
+                          {
+                            label: 'Share',
+                            icon: Share2,
+                            onClick: () => {
+                              const partyName = inv.customer_name || inv.vendor_name || '';
+                              const matched = findPartyByName(partyName);
+                              const docNo = inv.invoice_number || inv.bill_number || '';
+                              setSharePayload({
+                                title: `Share Sales Invoice #${docNo}`,
+                                documentType: 'Sales Invoice',
+                                partyName,
+                                partyPhone: matched?.phone || '',
+                                partyId: matched?.id ?? null,
+                                defaultMessage: buildDocumentShareMessage({
+                                  documentLabel: 'Sales Invoice',
+                                  docNumber: docNo,
+                                  date: inv.date,
+                                  partyName,
+                                  taxableAmount: Number(inv.total_without_gst || 0),
+                                  gstAmount: Number(inv.total_gst || 0),
+                                  grandTotal: Number(inv.grand_total || 0),
+                                  status: 'Pending',
+                                  outstanding: Number(inv.outstanding ?? inv.grand_total ?? 0),
+                                  companyName: companyInfo?.name
+                                }),
+                                generatePdfFile: () =>
+                                  generateInvoicePdfFile({
+                                    invoice: inv,
+                                    companyId: cid,
+                                    companyInfo,
+                                    parties
+                                  })
                               });
                             }
                           }
@@ -1689,6 +1875,42 @@ const Reports: React.FC = () => {
                                 partyName: b.vendor_name || b.customer_name || '',
                                 billId: b.id,
                                 amount: Number(b.outstanding ?? b.grand_total ?? 0)
+                              });
+                            }
+                          },
+                          {
+                            label: 'Share',
+                            icon: Share2,
+                            onClick: () => {
+                              const partyName = b.vendor_name || b.customer_name || '';
+                              const matched = findPartyByName(partyName);
+                              const docNo = b.bill_number || b.invoice_number || '';
+                              setSharePayload({
+                                title: `Share Purchase Bill #${docNo}`,
+                                documentType: 'Purchase Bill',
+                                partyName,
+                                partyPhone: matched?.phone || '',
+                                partyId: matched?.id ?? null,
+                                defaultMessage: buildDocumentShareMessage({
+                                  documentLabel: 'Purchase Bill',
+                                  docNumber: docNo,
+                                  date: b.date,
+                                  partyName,
+                                  taxableAmount: Number(b.total_without_gst || 0),
+                                  gstAmount: Number(b.total_gst || 0),
+                                  grandTotal: Number(b.grand_total || 0),
+                                  status: 'Pending',
+                                  outstanding: Number(b.outstanding ?? b.grand_total ?? 0),
+                                  companyName: companyInfo?.name
+                                }),
+                                generatePdfFile: () =>
+                                  generateInvoicePdfFile({
+                                    invoice: b,
+                                    companyId: cid,
+                                    companyInfo,
+                                    parties,
+                                    docTitleOverride: 'Purchase Bill'
+                                  })
                               });
                             }
                           }
@@ -1852,16 +2074,61 @@ const Reports: React.FC = () => {
                             </span>
                           </td>
                           <td className="py-3 px-4 text-center">
-                            <button 
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setSelectedParty(p);
-                              }}
-                              className="px-2.5 py-1 bg-primary text-white rounded text-xs font-semibold hover:bg-primary-dark transition-colors cursor-pointer shadow-2xs"
-                            >
-                              View Ledger
-                            </button>
+                            <div className="inline-flex items-center justify-center gap-1.5">
+                              <button 
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSelectedParty(p);
+                                }}
+                                className="px-2.5 py-1 bg-primary text-white rounded text-xs font-semibold hover:bg-primary-dark transition-colors cursor-pointer shadow-2xs"
+                              >
+                                View Ledger
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const ledger = buildPartyLedgerComputation({
+                                    party: p,
+                                    salesData,
+                                    purchaseData,
+                                    dateRange
+                                  });
+                                  setSharePayload({
+                                    title: `Share Party Ledger — ${p.name}`,
+                                    documentType: 'Party Ledger',
+                                    partyName: p.name || '',
+                                    partyPhone: p.phone || '',
+                                    partyId: p.id ?? null,
+                                    defaultMessage: buildLedgerShareMessage({
+                                      partyName: p.name || '',
+                                      companyName: companyInfo?.name,
+                                      fromDate: partyFromDate || dateRange.startDate || undefined,
+                                      toDate: partyToDate || dateRange.endDate || undefined,
+                                      totalDebit: ledger.totalDebit,
+                                      totalCredit: ledger.totalCredit,
+                                      closingBalance: ledger.finalBalance
+                                    }),
+                                    generatePdfFile: () =>
+                                      generatePartyLedgerPdfFile({
+                                        party: p,
+                                        companyInfo,
+                                        ledgerRows: ledger.rows,
+                                        dateRange: {
+                                          startDate: dateRange.startDate || undefined,
+                                          endDate: dateRange.endDate || undefined
+                                        },
+                                        companyId: cid
+                                      })
+                                  });
+                                }}
+                                className="p-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 rounded transition-colors cursor-pointer shadow-2xs"
+                                title="Share ledger on WhatsApp"
+                              >
+                                <Share2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1901,13 +2168,51 @@ const Reports: React.FC = () => {
                     </span>
                   }
                   actionButton={
-                    <button
-                      type="button"
-                      onClick={handlePrintPartyLedger}
-                      className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold flex items-center cursor-pointer shadow-2xs"
-                    >
-                      <Printer className="w-3.5 h-3.5 mr-1.5 text-primary" /> Print Ledger
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSharePayload({
+                            title: `Share Party Ledger — ${selectedParty.name}`,
+                            documentType: 'Party Ledger',
+                            partyName: selectedParty.name || '',
+                            partyPhone: selectedParty.phone || '',
+                            partyId: selectedParty.id ?? null,
+                            defaultMessage: buildLedgerShareMessage({
+                              partyName: selectedParty.name || '',
+                              companyName: companyInfo?.name,
+                              fromDate: partyFromDate || dateRange.startDate || undefined,
+                              toDate: partyToDate || dateRange.endDate || undefined,
+                              totalDebit: selectedPartyLedger.totalDebit,
+                              totalCredit: selectedPartyLedger.totalCredit,
+                              closingBalance: selectedPartyLedger.finalBalance
+                            }),
+                            generatePdfFile: () =>
+                              generatePartyLedgerPdfFile({
+                                party: selectedParty,
+                                companyInfo,
+                                ledgerRows: selectedPartyLedger.rows,
+                                dateRange: {
+                                  startDate: dateRange.startDate || undefined,
+                                  endDate: dateRange.endDate || undefined
+                                },
+                                companyId: cid
+                              })
+                          });
+                        }}
+                        className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold flex items-center cursor-pointer shadow-2xs"
+                        title="Share ledger on WhatsApp"
+                      >
+                        <Share2 className="w-3.5 h-3.5 mr-1.5 text-emerald-600 dark:text-emerald-400" /> Share
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handlePrintPartyLedger}
+                        className="px-3 py-1.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold flex items-center cursor-pointer shadow-2xs"
+                      >
+                        <Printer className="w-3.5 h-3.5 mr-1.5 text-primary" /> Print Ledger
+                      </button>
+                    </div>
                   }
                 />
 

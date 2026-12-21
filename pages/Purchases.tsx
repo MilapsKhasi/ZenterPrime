@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Search, Edit, XCircle, Filter, ChevronDown, Loader2, ReceiptText, Plus, CheckCircle2, Clock, ArrowUpCircle } from 'lucide-react';
+import { Search, Edit, XCircle, Filter, ChevronDown, Loader2, ReceiptText, Plus, CheckCircle2, Clock, ArrowUpCircle, Share2 } from 'lucide-react';
 import { formatCurrency, formatDate, getActiveCompanyId, normalizeBill, isRejectedRecord, getLinkedPaymentStatus, sortTransactionsNewestFirst } from '../utils/helpers';
 import { rejectPurchaseBill, restoreRejectedPurchaseBill, moveRejectedToRecycleBin } from '../utils/rejectionHelper';
 import Modal from '../components/Modal';
@@ -10,6 +10,10 @@ import SectionIcon from '../components/SectionIcon';
 import { supabase } from '../lib/supabase';
 import { useSecurityDemo } from '../context/SecurityDemoContext';
 import { useLicense } from '../context/LicenseContext';
+import { useCompany } from '../context/CompanyContext';
+import ShareModal, { type ShareModalPayload } from '../components/ShareModal';
+import { buildDocumentShareMessage } from '../utils/whatsappShare';
+import { generateInvoicePdfFile } from '../utils/sharePdfGenerator';
 import { PaymentVoucherModal } from '../components/PaymentVoucherModal';
 import { ActionMenu } from '../components/ActionMenu';
 import { RejectedEntryDetailsModal, RejectedEntryHistoryModal, buildRejectedActionMenuItems } from '../components/RejectedEntryModals';
@@ -19,12 +23,14 @@ import { TableAnimationOverlay } from '../components/TableAnimationOverlay';
 const Purchases = () => {
   const { verifyAction } = useSecurityDemo();
   const { isReadOnly } = useLicense();
+  const { activeCompany } = useCompany();
   const [bills, setBills] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState('All');
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingBill, setEditingBill] = useState<any | null>(null);
+  const [sharePayload, setSharePayload] = useState<ShareModalPayload | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [settlePayment, setSettlePayment] = useState<{
     isOpen: boolean;
@@ -440,6 +446,39 @@ const Purchases = () => {
                                   }
                                 },
                                 {
+                                  label: 'Share',
+                                  icon: Share2,
+                                  onClick: () => {
+                                    const partyName = b.vendor_name || b.customer_name || '';
+                                    setSharePayload({
+                                      title: `Share Purchase Bill #${b.bill_number || ''}`,
+                                      documentType: 'Purchase Bill',
+                                      partyName,
+                                      partyPhone: b.party_phone || '',
+                                      partyId: b.party_id ?? null,
+                                      defaultMessage: buildDocumentShareMessage({
+                                        documentLabel: 'Purchase Bill',
+                                        docNumber: b.bill_number || '',
+                                        date: b.date,
+                                        partyName,
+                                        taxableAmount: Number(b.total_without_gst || 0),
+                                        gstAmount: Number(b.total_gst || 0),
+                                        grandTotal: Number(b.grand_total || 0),
+                                        status: b.status,
+                                        outstanding: Number(b.outstanding ?? 0),
+                                        companyName: activeCompany?.name
+                                      }),
+                                      generatePdfFile: () =>
+                                        generateInvoicePdfFile({
+                                          invoice: b,
+                                          companyId: activeCompany?.id || getActiveCompanyId(),
+                                          companyInfo: activeCompany,
+                                          docTitleOverride: 'Purchase Bill'
+                                        })
+                                    });
+                                  }
+                                },
+                                {
                                   label: 'Reject Bill',
                                   icon: XCircle,
                                   variant: 'danger',
@@ -501,6 +540,11 @@ const Purchases = () => {
           }}
         />
       )}
+      <ShareModal
+        isOpen={!!sharePayload}
+        onClose={() => setSharePayload(null)}
+        payload={sharePayload}
+      />
     </div>
   );
 };

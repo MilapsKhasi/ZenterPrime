@@ -5,12 +5,16 @@ import { getActiveCompanyId, normalizeBill, isTransactionForParty, isRejectedRec
 import { 
   Plus, Search, Landmark, ArrowLeft, Maximize2, Minimize2, 
   Trash2, Edit, Eye, FileText, User, Contact, Filter, AlertCircle, Phone, 
-  Mail, MapPin, Lock
+  Mail, MapPin, Lock, Share2
 } from 'lucide-react';
 import Modal from '../components/Modal';
 import ConfirmDialog from '../components/ConfirmDialog';
 import PartyForm from '../components/PartyForm';
 import LedgerModal from '../components/LedgerModal';
+import ShareModal, { type ShareModalPayload } from '../components/ShareModal';
+import { buildLedgerShareMessage } from '../utils/whatsappShare';
+import { buildPartyLedgerComputation } from '../components/PartyLedgerDocument';
+import { generatePartyLedgerPdfFile } from '../utils/sharePdfGenerator';
 import EmptyState from '../components/EmptyState';
 import PageHeader from '../components/PageHeader';
 import { useLicense } from '../context/LicenseContext';
@@ -65,6 +69,7 @@ const Parties = () => {
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [editingParty, setEditingParty] = useState<any | null>(null);
   const [isLedgerOpen, setIsLedgerOpen] = useState(false);
+  const [sharePayload, setSharePayload] = useState<ShareModalPayload | null>(null);
   const [isFullScreen, setIsFullScreen] = useState(false);
   const [deleteDialog, setDeleteDialog] = useState<{ isOpen: boolean; party: any | null }>({
     isOpen: false,
@@ -416,6 +421,12 @@ const Parties = () => {
         />
       )}
 
+      <ShareModal
+        isOpen={!!sharePayload}
+        onClose={() => setSharePayload(null)}
+        payload={sharePayload}
+      />
+
       {/* Page Header */}
       <PageHeader
         icon={Contact}
@@ -646,12 +657,55 @@ const Parties = () => {
                         </span>
                       </h3>
                     </div>
-                    <button 
-                      onClick={() => setIsLedgerOpen(true)} 
-                      className="bg-primary hover:bg-primary-dark text-white font-bold text-xs px-6 py-3 rounded shadow-sm transition-none capitalize tracking-tight"
-                    >
-                      Open Party Statement
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!selectedParty) return;
+                          const isDebtor = selectedParty.party_type === 'customer' || selectedParty.is_customer === true;
+                          const openingBalanceVal = Number(selectedParty.balance) || 0;
+                          const totalDebit = partyStats.totalSales + partyStats.totalPayments + (isDebtor ? openingBalanceVal : 0);
+                          const totalCredit = partyStats.totalPurchases + partyStats.totalReceipts + (isDebtor ? 0 : openingBalanceVal);
+                          const comp = buildPartyLedgerComputation({
+                            party: selectedParty,
+                            salesData: salesInvoices,
+                            purchaseData: purchaseBills
+                          });
+                          setSharePayload({
+                            title: `Share Party Ledger — ${selectedParty.name}`,
+                            documentType: 'Party Ledger',
+                            partyName: selectedParty.name || '',
+                            partyPhone: selectedParty.phone || '',
+                            partyId: selectedParty.id ?? null,
+                            defaultMessage: buildLedgerShareMessage({
+                              partyName: selectedParty.name || '',
+                              companyName: activeCompany?.name,
+                              totalDebit,
+                              totalCredit,
+                              closingBalance: partyStats.netBalance
+                            }),
+                            generatePdfFile: () =>
+                              generatePartyLedgerPdfFile({
+                                party: selectedParty,
+                                companyInfo: activeCompany,
+                                ledgerRows: comp.rows,
+                                companyId: cid
+                              })
+                          });
+                        }}
+                        className="border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-xs px-4 py-3 rounded shadow-sm flex items-center gap-2 cursor-pointer"
+                        title="Share party ledger summary on WhatsApp"
+                      >
+                        <Share2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                        <span>Share</span>
+                      </button>
+                      <button 
+                        onClick={() => setIsLedgerOpen(true)} 
+                        className="bg-primary hover:bg-primary-dark text-white font-bold text-xs px-6 py-3 rounded shadow-sm transition-none capitalize tracking-tight cursor-pointer"
+                      >
+                        Open Party Statement
+                      </button>
+                    </div>
                   </div>
 
                   {/* Business & Contact info grids */}

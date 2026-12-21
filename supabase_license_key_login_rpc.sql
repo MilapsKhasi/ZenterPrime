@@ -505,8 +505,7 @@ BEGIN
   v_usr_json := CASE WHEN v_usr.id IS NOT NULL THEN to_jsonb(v_usr) ELSE '{}'::jsonb END;
 
   v_is_dev :=
-    coalesce(v_email, '') IN ('khasimilap@gmail.com', 'jagrutikhasi@gmail.com')
-    OR lower(trim(coalesce(v_prof_json->>'is_developer', ''))) IN ('true', 'yes', 'y', 't', '1')
+    lower(trim(coalesce(v_prof_json->>'is_developer', ''))) IN ('true', 'yes', 'y', 't', '1')
     OR lower(trim(coalesce(v_prof_json->>'license_type', ''))) = 'developer'
     OR lower(trim(coalesce(v_prof_json->>'role', ''))) = 'developer'
     OR lower(trim(coalesce(v_lic_json->>'is_developer', ''))) IN ('true', 'yes', 'y', 't', '1')
@@ -557,45 +556,12 @@ $$;
 REVOKE ALL ON FUNCTION public.get_my_launch_license_info() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.get_my_launch_license_info() TO authenticated;
 
--- 5. Mark developer accounts in database (khasimilap@gmail.com & jagrutikhasi@gmail.com)
+-- 5. Ensure developer privilege column exists on public.profiles.
+--    Grant developer status explicitly via controlled admin SQL / service_role by account UUID,
+--    never via hardcoded emails in source control:
+--      UPDATE public.profiles
+--         SET is_developer = true, license_type = 'developer', license_status = 'active'
+--       WHERE id = '<TARGET_AUTH_USER_UUID>';
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS is_developer boolean DEFAULT false;
-
-DO $$
-DECLARE
-  v_col_type text;
-  v_dev_user record;
-BEGIN
-  SELECT data_type
-    INTO v_col_type
-    FROM information_schema.columns
-   WHERE table_schema = 'public'
-     AND table_name = 'profiles'
-     AND column_name = 'is_developer';
-
-  FOR v_dev_user IN
-    SELECT id, lower(trim(email)) AS email, created_at
-      FROM auth.users
-     WHERE lower(trim(email)) IN ('khasimilap@gmail.com', 'jagrutikhasi@gmail.com')
-  LOOP
-    INSERT INTO public.profiles (id, full_name, license_type, license_status, created_at)
-    VALUES (
-      v_dev_user.id,
-      split_part(v_dev_user.email, '@', 1),
-      'developer',
-      'active',
-      coalesce(v_dev_user.created_at, now())
-    )
-    ON CONFLICT (id) DO UPDATE
-      SET license_type = 'developer',
-          license_status = 'active';
-
-    IF v_col_type = 'boolean' THEN
-      EXECUTE 'UPDATE public.profiles SET is_developer = true WHERE id = $1' USING v_dev_user.id;
-    ELSIF v_col_type IS NOT NULL THEN
-      EXECUTE 'UPDATE public.profiles SET is_developer = ''YES'' WHERE id = $1' USING v_dev_user.id;
-    END IF;
-  END LOOP;
-END;
-$$;
 
 

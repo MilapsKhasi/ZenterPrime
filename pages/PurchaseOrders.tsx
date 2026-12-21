@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { Search, Plus, Edit, XCircle, ShoppingCart, Loader2, Lock, ReceiptText, CheckCircle2 } from 'lucide-react';
+import { Search, Plus, Edit, XCircle, ShoppingCart, Loader2, Lock, ReceiptText, CheckCircle2, Share2 } from 'lucide-react';
 import { formatDate, formatCurrency, getActiveCompanyId, isRejectedRecord, sortTransactionsNewestFirst } from '../utils/helpers';
 import { getRejectedOrdersCache, rejectPurchaseOrder, restoreRejectedPurchaseOrder, moveRejectedToRecycleBin } from '../utils/rejectionHelper';
 import Modal from '../components/Modal';
@@ -12,10 +12,14 @@ import SectionIcon from '../components/SectionIcon';
 import PurchaseOrderForm, { getCachedPurchaseOrderItems } from '../components/PurchaseOrderForm';
 import BillForm from '../components/BillForm';
 import { supabase } from '../lib/supabase';
+import ShareModal, { type ShareModalPayload } from '../components/ShareModal';
+import { buildDocumentShareMessage } from '../utils/whatsappShare';
+import { generateInvoicePdfFile } from '../utils/sharePdfGenerator';
 import { ActionMenu } from '../components/ActionMenu';
 import { RejectedEntryDetailsModal, RejectedEntryHistoryModal, buildRejectedActionMenuItems } from '../components/RejectedEntryModals';
 import { useLicense } from '../context/LicenseContext';
 import { useSecurityDemo } from '../context/SecurityDemoContext';
+import { useCompany } from '../context/CompanyContext';
 import { useRowAnimations } from '../hooks/useRowAnimations';
 import { TableAnimationOverlay } from '../components/TableAnimationOverlay';
 
@@ -112,12 +116,14 @@ export const PurchaseOrders = () => {
   const navigate = useNavigate();
   const { isReadOnly } = useLicense();
   const { verifyAction } = useSecurityDemo();
+  const { activeCompany } = useCompany();
   const [orders, setOrders] = useState<any[]>([]);
   const [billedMapById, setBilledMapById] = useState<Record<string, BilledOrderRecord>>({});
   const [billedMapByRef, setBilledMapByRef] = useState<Record<string, BilledOrderRecord>>({});
   const [rejectedCache, setRejectedCache] = useState<{ byId: Record<string, any>; byOrderNumber: Record<string, any> }>({ byId: {}, byOrderNumber: {} });
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [sharePayload, setSharePayload] = useState<ShareModalPayload | null>(null);
   const [editingOrder, setEditingOrder] = useState<any | null>(null);
   const [convertingOrder, setConvertingOrder] = useState<any | null>(null);
   const [billDraftData, setBillDraftData] = useState<any | null>(null);
@@ -831,6 +837,61 @@ export const PurchaseOrders = () => {
                                     }
                                   },
                                   {
+                                    label: 'Share',
+                                    icon: Share2,
+                                    onClick: () => {
+                                      const partyName = o.supplier_name || o.vendor_name || o.customer_name || '';
+                                      const docNo = o.order_number || o.po_number || o.bill_number || '';
+                                      const cid = activeCompany?.id || getActiveCompanyId();
+                                      const cachedItems = getCachedPurchaseOrderItems(cid, o);
+                                      const poItems = Array.isArray(o.items) && o.items.length > 0 ? o.items : cachedItems;
+                                      const grandTotal = Number(o.grand_total || o.total_amount || o.total_order_value || o.amount || 0);
+                                      const totalWithoutGst = Number(o.total_without_gst ?? o.subtotal ?? grandTotal);
+                                      const totalGst = Number(o.total_gst || 0);
+                                      setSharePayload({
+                                        title: `Share Purchase Order #${docNo}`,
+                                        documentType: 'Purchase Order',
+                                        partyName,
+                                        partyPhone: o.party_phone || '',
+                                        partyId: o.party_id ?? null,
+                                        defaultMessage: buildDocumentShareMessage({
+                                          documentLabel: 'Purchase Order',
+                                          docNumber: docNo,
+                                          date: o.date || o.order_date,
+                                          partyName,
+                                          taxableAmount: totalWithoutGst,
+                                          gstAmount: totalGst,
+                                          grandTotal,
+                                          status: getBilledInfo(o) ? 'Billed' : 'Pending',
+                                          companyName: activeCompany?.name
+                                        }),
+                                        generatePdfFile: () =>
+                                          generateInvoicePdfFile({
+                                            invoice: {
+                                              ...o,
+                                              date: o.date || o.order_date,
+                                              invoice_number: docNo,
+                                              bill_number: docNo,
+                                              vendor_name: partyName,
+                                              customer_name: partyName,
+                                              total_without_gst: totalWithoutGst,
+                                              total_gst: totalGst,
+                                              grand_total: grandTotal,
+                                              items: poItems,
+                                              items_raw: {
+                                                ...(typeof o.items_raw === 'object' && o.items_raw ? o.items_raw : {}),
+                                                line_items: poItems
+                                              },
+                                              description: o.items_description || o.notes || o.remarks || ''
+                                            },
+                                            companyId: cid,
+                                            companyInfo: activeCompany,
+                                            docTitleOverride: 'Purchase Order'
+                                          })
+                                      });
+                                    }
+                                  },
+                                  {
                                     label: 'Reject Order',
                                     icon: XCircle,
                                     variant: 'danger',
@@ -857,6 +918,11 @@ export const PurchaseOrders = () => {
           </div>
         )}
       </div>
+      <ShareModal
+        isOpen={!!sharePayload}
+        onClose={() => setSharePayload(null)}
+        payload={sharePayload}
+      />
     </div>
   );
 };

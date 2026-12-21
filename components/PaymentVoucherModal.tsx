@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Loader2, Calendar, CreditCard, FileText, ArrowDownCircle, ArrowUpCircle } from 'lucide-react';
+import { Loader2, Calendar, CreditCard, FileText, ArrowDownCircle, ArrowUpCircle, Share2 } from 'lucide-react';
 import Modal from './Modal';
+import ShareModal from './ShareModal';
+import { buildVoucherShareMessage } from '../utils/whatsappShare';
 import { supabase } from '../lib/supabase';
 import { runAccountingTransaction } from '../lib/offlineTransaction';
 import { getActiveCompanyId, formatDate, normalizeBill, safeSupabaseSave, syncTransactionToCashbook, formatCurrency, isTransactionForParty, isRejectedRecord, getLinkedPaymentStatus } from '../utils/helpers';
@@ -41,6 +43,7 @@ export const PaymentVoucherModal: React.FC<PaymentVoucherModalProps> = ({
   const [description, setDescription] = useState<string>('');
   const [saving, setSaving] = useState(false);
   const [isSaveAndNew, setIsSaveAndNew] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
 
   const [customers, setCustomers] = useState<any[]>([]);
   const [vendors, setVendors] = useState<any[]>([]);
@@ -640,6 +643,16 @@ export const PaymentVoucherModal: React.FC<PaymentVoucherModalProps> = ({
             Discard
           </button>
           <button
+            type="button"
+            onClick={() => setShowShareModal(true)}
+            disabled={saving || !partyName.trim()}
+            className="h-10 px-4 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-sm font-medium transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            title="Share voucher on WhatsApp"
+          >
+            <Share2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            <span>Share</span>
+          </button>
+          <button
             type="submit"
             onClick={() => setIsSaveAndNew(false)}
             disabled={saving}
@@ -659,6 +672,36 @@ export const PaymentVoucherModal: React.FC<PaymentVoucherModalProps> = ({
           </button>
         </div>
       </form>
+
+      {showShareModal && (
+        <ShareModal
+          isOpen={showShareModal}
+          onClose={() => setShowShareModal(false)}
+          payload={{
+            title: `Share ${voucherType} Voucher`,
+            documentType: `${voucherType} Voucher`,
+            partyName,
+            partyPhone:
+              (voucherType === 'Receipt' ? customers : vendors).find(
+                (p) => p.name?.trim().toLowerCase() === partyName.trim().toLowerCase()
+              )?.phone || '',
+            partyId:
+              (voucherType === 'Receipt' ? customers : vendors).find(
+                (p) => p.name?.trim().toLowerCase() === partyName.trim().toLowerCase()
+              )?.id ?? null,
+            defaultMessage: buildVoucherShareMessage({
+              voucherType,
+              voucherNo: 'DRAFT',
+              date,
+              partyName,
+              amount: parseFloat(amount) || 0,
+              account,
+              description,
+              companyName: activeCompany?.name
+            })
+          }}
+        />
+      )}
     </Modal>
   );
 };

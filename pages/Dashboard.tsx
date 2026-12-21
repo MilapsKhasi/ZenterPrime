@@ -141,24 +141,82 @@ const Dashboard = () => {
     return v.bill_number?.toLowerCase().includes(search) || partyName.toLowerCase().includes(search);
   }).slice(0, 10);
 
-  const StatBox = ({ label, value, subLabel, icon: Icon }: any) => {
-    let subColor = 'text-slate-600 dark:text-slate-300 font-medium';
+  const StatBox = ({
+    label,
+    value,
+    subLabel,
+    subAmount,
+    icon: Icon,
+    accent = 'primary'
+  }: {
+    label: string;
+    value: string | number;
+    subLabel?: string;
+    subAmount?: string;
+    icon: any;
+    accent?: 'primary' | 'emerald' | 'amber' | 'slate';
+  }) => {
+    let subColor = 'text-slate-500 dark:text-slate-400 font-medium';
+    let subAmountColor = 'text-slate-700 dark:text-slate-200';
+    let iconBoxClass = 'bg-primary/10 text-primary dark:bg-primary/20 dark:text-[var(--primary-on-dark)]';
+
+    if (accent === 'emerald') {
+      iconBoxClass = 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-400';
+    } else if (accent === 'amber') {
+      iconBoxClass = 'bg-amber-50 text-amber-600 dark:bg-amber-950/50 dark:text-amber-400';
+    } else if (accent === 'slate') {
+      iconBoxClass = 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300';
+    }
+
     if (typeof subLabel === 'string') {
       if (subLabel.includes('Net Recv')) {
-        subColor = 'text-emerald-600 dark:text-emerald-400 font-semibold';
+        subColor = 'text-emerald-700 dark:text-emerald-400 font-medium';
+        subAmountColor = 'text-emerald-700 dark:text-emerald-300 font-bold';
       } else if (subLabel.includes('Net Payable')) {
-        subColor = 'text-amber-600 dark:text-amber-400 font-semibold';
+        subColor = 'text-amber-700 dark:text-amber-400 font-medium';
+        subAmountColor = 'text-amber-700 dark:text-amber-300 font-bold';
       }
     }
 
+    const valueStr = String(value);
+    const currencyMatch = valueStr.match(/^(.+?)(\.\d{2})$/);
+
     return (
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-xl hover:border-slate-300 dark:hover:border-slate-700 transition-colors shadow-2xs">
-        <div className="flex items-center justify-between mb-2">
-          <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 capitalize tracking-tight">{label}</span>
-          <Icon className="w-4 h-4 text-slate-400 dark:text-slate-500" />
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 rounded-xl hover:border-slate-300 dark:hover:border-slate-700 transition-colors shadow-2xs flex flex-col justify-between min-h-[146px]">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[13px] font-semibold text-slate-500 dark:text-slate-400 capitalize tracking-tight">
+            {label}
+          </span>
+          <div className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${iconBoxClass}`}>
+            <Icon className="w-4 h-4" />
+          </div>
         </div>
-        <div className="text-lg font-bold text-slate-900 dark:text-white leading-tight mb-1.5 tracking-tight">{value}</div>
-        {subLabel && <div className={`text-xs ${subColor} tracking-tight`}>{subLabel}</div>}
+
+        <div className="my-3.5 tabular-nums tracking-tight leading-none text-slate-900 dark:text-white break-words">
+          {currencyMatch ? (
+            <div className="flex items-baseline flex-wrap gap-x-0.5">
+              <span className="text-[28px] sm:text-[32px] xl:text-[34px] font-extrabold leading-none">
+                {currencyMatch[1]}
+              </span>
+              <span className="text-base sm:text-lg font-semibold text-slate-400 dark:text-slate-500 leading-none">
+                {currencyMatch[2]}
+              </span>
+            </div>
+          ) : (
+            <span className="text-[28px] sm:text-[32px] xl:text-[34px] font-extrabold leading-none">
+              {valueStr}
+            </span>
+          )}
+        </div>
+
+        {subLabel && (
+          <div className={`text-xs sm:text-[13px] ${subColor} tracking-tight flex items-center flex-wrap gap-x-1.5`}>
+            <span>{subLabel}</span>
+            {subAmount && (
+              <span className={`tabular-nums ${subAmountColor}`}>{subAmount}</span>
+            )}
+          </div>
+        )}
       </div>
     );
   };
@@ -241,10 +299,36 @@ const Dashboard = () => {
       />
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatBox label="Sales (Gross)" value={formatCurrency(stats.totalSales)} subLabel={`Net Recv: ${formatCurrency(stats.receivables)}`} icon={BadgeIndianRupee} />
-        <StatBox label="Purchases" value={formatCurrency(stats.totalPurchases)} subLabel={`Net Payable: ${formatCurrency(stats.payables)}`} icon={ShoppingCart} />
-        <StatBox label="Active Partners" value={stats.totalVendors + stats.totalCustomers} subLabel={`${stats.totalVendors} Vendors / ${stats.totalCustomers} Customers`} icon={Users} />
-        <StatBox label="Inventory" value={stats.stockItems} subLabel="Registered SKU Items" icon={Package} />
+        <StatBox
+          label="Sales (Gross)"
+          value={formatCurrency(stats.totalSales)}
+          subLabel="Net Recv:"
+          subAmount={formatCurrency(stats.receivables)}
+          icon={BadgeIndianRupee}
+          accent="emerald"
+        />
+        <StatBox
+          label="Purchases"
+          value={formatCurrency(stats.totalPurchases)}
+          subLabel="Net Payable:"
+          subAmount={formatCurrency(stats.payables)}
+          icon={ShoppingCart}
+          accent="amber"
+        />
+        <StatBox
+          label="Active Partners"
+          value={stats.totalVendors + stats.totalCustomers}
+          subLabel={`${stats.totalVendors} Vendors / ${stats.totalCustomers} Customers`}
+          icon={Users}
+          accent="primary"
+        />
+        <StatBox
+          label="Inventory"
+          value={stats.stockItems}
+          subLabel="Registered SKU Items"
+          icon={Package}
+          accent="slate"
+        />
       </div>
 
       {/* Sales vs Purchases Comparison Graph */}

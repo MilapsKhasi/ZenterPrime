@@ -63,23 +63,11 @@ CREATE TRIGGER trg_protect_profile_developer_flag
   FOR EACH ROW
   EXECUTE FUNCTION public._protect_profile_developer_flag();
 
--- 3. Mark designated ZenterPrime developer account(s) explicitly in public.profiles
---    (Only updates matching developer email rows; existing customer profiles are untouched.)
-INSERT INTO public.profiles (id, full_name, is_developer, license_type, license_status, created_at)
-SELECT u.id,
-       COALESCE(u.raw_user_meta_data->>'full_name', split_part(u.email, '@', 1)),
-       true,
-       'developer',
-       'active',
-       COALESCE(u.created_at, now())
-  FROM auth.users u
- WHERE lower(trim(u.email)) IN ('milapkhasi04@gmail.com', 'khasimilap@gmail.com')
-ON CONFLICT (id) DO UPDATE
-  SET is_developer = true,
-      license_type = 'developer',
-      license_status = 'active';
-
--- Also ensure any profile already flagged is_developer = true has active developer status
+-- 3. Synchronize profiles explicitly flagged is_developer = true in the database.
+--    To grant developer status to an account, run an explicit admin UPDATE by user UUID:
+--      UPDATE public.profiles
+--         SET is_developer = true, license_type = 'developer', license_status = 'active'
+--       WHERE id = '<TARGET_AUTH_USER_UUID>';
 UPDATE public.profiles
    SET license_type = 'developer',
        license_status = 'active'
@@ -110,5 +98,4 @@ SELECT u.email,
        p.created_at
   FROM public.profiles p
   JOIN auth.users u ON u.id = p.id
- WHERE p.is_developer = true
-    OR lower(trim(u.email)) IN ('milapkhasi04@gmail.com', 'khasimilap@gmail.com');
+ WHERE p.is_developer = true;

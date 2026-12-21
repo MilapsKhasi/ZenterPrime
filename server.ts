@@ -13,6 +13,7 @@ import {
 import {
   handleLicenseStatus,
   handleLicenseActivate,
+  handleLicensePublicKey,
   handleBeaconHeartbeat,
   handleBeaconTransfer,
   handleLicenseKeyLookup,
@@ -80,6 +81,10 @@ app.all('/api/auth/device/revoke', (req: Request, res: Response) => {
 /* ========================================================================== */
 /* Account-Based Licensing & License Beacon API Routes                        */
 /* ========================================================================== */
+
+app.all('/api/license/public-key', (req: Request, res: Response) => {
+  void handleLicensePublicKey(req, res);
+});
 
 app.all('/api/license/status', (req: Request, res: Response) => {
   void handleLicenseStatus(req, res);

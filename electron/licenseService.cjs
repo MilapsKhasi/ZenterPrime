@@ -1,15 +1,68 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const os = require('os');
 
 const OFFLINE_GRACE_WINDOW_DAYS = 7;
 const OFFLINE_GRACE_WINDOW_MS = OFFLINE_GRACE_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+const CLOCK_SKEW_TOLERANCE_MS = 5 * 60 * 1000;
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const CACHE_FILENAME = 'zenterprime_license_envelope_v1.json';
+const CACHE_FILENAME = 'zenterprime_license_envelope_v2.json';
+
+let runtimePublicKeyPem = null;
+let lastObservedClockMs = 0;
 
 function isValidUuid(val) {
   return typeof val === 'string' && UUID_REGEX.test(val.trim());
+}
+
+function normalizePem(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('-----BEGIN ')) {
+    return trimmed.replace(/\\n/g, '\n');
+  }
+  try {
+    const decoded = Buffer.from(trimmed, 'base64').toString('utf8').trim();
+    if (decoded.includes('-----BEGIN ')) return decoded;
+  } catch {}
+  return trimmed;
+}
+
+function getPinnedPublicKeyPem() {
+  const configured = (process.env.LICENSE_PUBLIC_KEY || process.env.VITE_LICENSE_PUBLIC_KEY || '').trim();
+  if (configured) {
+    const pem = normalizePem(configured);
+    if (pem.includes('-----BEGIN PUBLIC KEY-----')) return pem;
+  }
+  return runtimePublicKeyPem;
+}
+
+function setRuntimePublicKeyPem(pem) {
+  if (!pem) {
+    runtimePublicKeyPem = null;
+    return;
+  }
+  const normalized = normalizePem(pem);
+  if (normalized.includes('-----BEGIN PUBLIC KEY-----')) {
+    runtimePublicKeyPem = normalized;
+  }
+}
+
+function validateApiBaseUrl(rawUrl) {
+  const clean = String(rawUrl || process.env.ZENTERPRIME_API_URL || '').trim().replace(/\/+$/, '');
+  if (!clean) return null;
+  let parsed;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    return null;
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLocalDev = parsed.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1');
+  if (parsed.protocol === 'https:' || isLocalDev) {
+    return `${parsed.protocol}//${parsed.host}`;
+  }
+  return null;
 }
 
 function validateSupabaseConfig(supabaseUrl, supabaseAnonKey) {
@@ -42,29 +95,145 @@ function getCacheFilePath(app) {
   return targetPath;
 }
 
-function deriveLocalHmacKey(userId) {
-  const hostMaterial = `${os.hostname()}|${os.platform()}|${os.arch()}|zenterprime-license-v1`;
-  return crypto.createHash('sha256').update(`${hostMaterial}|${String(userId || '')}`).digest();
-}
-
-function signEnvelopePayload(userId, payloadObj) {
-  const key = deriveLocalHmacKey(userId);
-  return crypto.createHmac('sha256', key).update(JSON.stringify(payloadObj)).digest('hex');
-}
-
-function verifyEnvelopeSignature(userId, payloadObj, signatureHex) {
-  if (typeof signatureHex !== 'string' || !/^[0-9a-f]{64}$/i.test(signatureHex)) {
-    return false;
+/**
+ * Cryptographically verifies a server-signed ECDSA P-256 (ES256 / IEEE P1363) entitlement token
+ * using ONLY the trusted public verification key (private key NEVER exists in Electron).
+ */
+function verifySignedEntitlementToken(token, expectedUserId, options = {}) {
+  if (typeof token !== 'string' || !token.startsWith('v2.')) {
+    return { valid: false, reason: 'invalid_signature' };
   }
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts[0] !== 'v2' || !parts[1] || !parts[2]) {
+    return { valid: false, reason: 'invalid_signature' };
+  }
+
+  const publicKeyPem = options.publicKeyPem ? normalizePem(options.publicKeyPem) : getPinnedPublicKeyPem();
+  if (!publicKeyPem || !publicKeyPem.includes('-----BEGIN PUBLIC KEY-----')) {
+    return { valid: false, reason: 'missing_public_key' };
+  }
+
+  let claims;
   try {
-    const expectedHex = signEnvelopePayload(userId, payloadObj);
-    const actualBuf = Buffer.from(signatureHex, 'hex');
-    const expectedBuf = Buffer.from(expectedHex, 'hex');
-    if (actualBuf.length !== expectedBuf.length) return false;
-    return crypto.timingSafeEqual(actualBuf, expectedBuf);
+    const publicKey = crypto.createPublicKey(publicKeyPem);
+    const sigBuf = Buffer.from(parts[2], 'base64url');
+    if (sigBuf.length !== 64) {
+      return { valid: false, reason: 'invalid_signature' };
+    }
+    const ok = crypto.verify(
+      'sha256',
+      Buffer.from(`v2.${parts[1]}`, 'utf8'),
+      { key: publicKey, dsaEncoding: 'ieee-p1363' },
+      sigBuf
+    );
+    if (!ok) {
+      return { valid: false, reason: 'invalid_signature' };
+    }
+    claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+    if (!claims || claims.v !== 2 || claims.alg !== 'ES256' || !claims.userId) {
+      return { valid: false, reason: 'invalid_signature' };
+    }
   } catch {
-    return false;
+    return { valid: false, reason: 'invalid_signature' };
   }
+
+  if (!expectedUserId || claims.userId !== expectedUserId) {
+    return { valid: false, reason: 'user_mismatch', claims };
+  }
+
+  const nowMs = typeof options.nowMs === 'number' ? options.nowMs : Date.now();
+  const issuedAtMs = Date.parse(claims.issuedAt || claims.serverTime || '');
+  if (Number.isNaN(issuedAtMs)) {
+    return { valid: false, reason: 'invalid_signature', claims };
+  }
+
+  // Clock rollback protection
+  if (nowMs < issuedAtMs - CLOCK_SKEW_TOLERANCE_MS) {
+    return { valid: false, reason: 'clock_tampered', claims };
+  }
+  const watermarkMs = Math.max(lastObservedClockMs, options.lastObservedMs || 0);
+  if (watermarkMs > 0 && nowMs < watermarkMs - CLOCK_SKEW_TOLERANCE_MS) {
+    return { valid: false, reason: 'clock_tampered', claims };
+  }
+  lastObservedClockMs = Math.max(lastObservedClockMs, issuedAtMs, nowMs);
+
+  if (options.allowInactive) {
+    return { valid: true, claims };
+  }
+
+  if (!claims.isDeveloper) {
+    if (isActivePaidLifecycleState(claims.lifecycleState)) {
+      if (claims.paymentVerified !== true) {
+        return { valid: false, reason: 'payment_unverified', claims };
+      }
+      if (claims.approved !== true) {
+        return { valid: false, reason: 'approval_unverified', claims };
+      }
+    } else if (claims.lifecycleState !== 'trial') {
+      return { valid: false, reason: 'inactive_license', claims };
+    }
+
+    if (claims.billingCycle !== 'lifetime' && claims.expiresAt) {
+      const expMs = Date.parse(claims.expiresAt);
+      if (Number.isNaN(expMs) || nowMs >= expMs) {
+        return { valid: false, reason: 'license_expired', claims };
+      }
+    }
+
+    if (claims.lifecycleState === 'trial') {
+      const trialEndIso = claims.trialEnd || claims.expiresAt;
+      const trialEndMs = trialEndIso ? Date.parse(trialEndIso) : NaN;
+      if (Number.isNaN(trialEndMs) || nowMs >= trialEndMs) {
+        return { valid: false, reason: 'license_expired', claims };
+      }
+    }
+  }
+
+  if (options.enforceOfflineGrace !== false) {
+    const graceIso = claims.offlineGraceUntil || null;
+    const graceMs = graceIso ? Date.parse(graceIso) : NaN;
+    if (!graceIso || Number.isNaN(graceMs) || nowMs >= graceMs) {
+      return { valid: false, reason: 'offline_grace_expired', claims };
+    }
+  }
+
+  return { valid: true, claims };
+}
+
+function buildSnapshotFromVerifiedClaims(claims, entitlementToken) {
+  const isDev = Boolean(claims.isDeveloper);
+  const lifecycleState = isDev ? 'active_lifetime' : claims.lifecycleState;
+  const plan = isDev ? 'professional' : normalizePlanId(claims.plan);
+  const entitlements = computeEntitlements(lifecycleState, plan);
+  return {
+    serverTime: claims.serverTime || claims.issuedAt,
+    userId: claims.userId,
+    email: String(claims.email || '').toLowerCase(),
+    licenseId: claims.licenseId || null,
+    licenseKeyMasked: claims.licenseKeyMasked || null,
+    lifecycleState,
+    plan,
+    billingCycle: isDev ? 'lifetime' : claims.billingCycle,
+    priceInr: claims.priceInr ?? null,
+    startsAt: claims.startsAt || null,
+    expiresAt: isDev ? null : (claims.expiresAt || null),
+    trialStart: isDev ? null : (claims.trialStart || null),
+    trialEnd: isDev ? null : (claims.trialEnd || null),
+    trialActive: isDev ? false : Boolean(claims.trialActive),
+    isDeveloper: isDev,
+    workspaceCount: typeof claims.workspaceCount === 'number' ? claims.workspaceCount : 0,
+    entitlements,
+    beacon: {
+      status: isDev ? 'authorized' : (claims.beaconStatus || 'not_applicable'),
+      maxDevices: isDev ? Math.max(5, claims.maxDevices || 5) : (claims.maxDevices || entitlements.maxDevices),
+      activeDevices: [],
+    },
+    paymentVerified: Boolean(claims.paymentVerified),
+    approved: Boolean(claims.approved),
+    signedAt: claims.issuedAt,
+    offlineGraceUntil: claims.offlineGraceUntil || null,
+    entitlementToken,
+  };
 }
 
 function normalizePlanId(rawPlan) {
@@ -221,6 +390,40 @@ function applyDeveloperExemption(snapshot) {
   };
 }
 
+const VERIFIED_PAYMENT_STATUSES = new Set([
+  'paid', 'captured', 'verified', 'succeeded', 'completed', 'settled', 'authorized_and_captured', 'success',
+]);
+const REJECTED_PAYMENT_STATUSES = new Set([
+  'unpaid', 'pending', 'failed', 'refunded', 'created', 'attempted', 'cancelled', 'canceled', 'disputed', 'chargeback', 'expired', 'none',
+]);
+const APPROVED_STATUSES = new Set(['approved', 'active', 'verified', 'auto_approved']);
+const REJECTED_APPROVAL_STATUSES = new Set([
+  'pending', 'pending_approval', 'rejected', 'denied', 'suspended', 'revoked', 'unapproved', 'hold', 'blocked',
+]);
+
+function isLicenseRowPaidAndApproved(row) {
+  if (!row || typeof row !== 'object') return { paymentVerified: false, approved: false };
+  const meta = row.metadata && typeof row.metadata === 'object' ? row.metadata : {};
+  const rawPayment = String(
+    row.payment_status ?? row.razorpay_payment_status ?? meta.payment_status ?? meta.razorpay_payment_status ?? ''
+  ).trim().toLowerCase();
+  let paymentVerified = true;
+  if (row.is_paid === false || row.payment_verified === false || meta.is_paid === false || meta.payment_verified === false) {
+    paymentVerified = false;
+  } else if (rawPayment && (REJECTED_PAYMENT_STATUSES.has(rawPayment) || !VERIFIED_PAYMENT_STATUSES.has(rawPayment))) {
+    paymentVerified = false;
+  }
+
+  const rawApproval = String(row.approval_status ?? meta.approval_status ?? '').trim().toLowerCase();
+  let approved = true;
+  if (row.is_approved === false || row.approved === false || meta.is_approved === false || meta.approved === false) {
+    approved = false;
+  } else if (rawApproval && (REJECTED_APPROVAL_STATUSES.has(rawApproval) || !APPROVED_STATUSES.has(rawApproval))) {
+    approved = false;
+  }
+  return { paymentVerified, approved };
+}
+
 function pickPrimaryLicenseRow(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return null;
   const nowMs = Date.now();
@@ -229,11 +432,12 @@ function pickPrimaryLicenseRow(rows) {
     const rawCycle = String(row.billing_cycle || row.billing_period || '').trim().toLowerCase();
     const expMs = row.expires_at ? Date.parse(row.expires_at) : NaN;
     const isUnexpired = rawCycle === 'lifetime' || !row.expires_at || Number.isNaN(expMs) || expMs > nowMs;
+    const { paymentVerified, approved } = isLicenseRowPaidAndApproved(row);
     if (isDeveloperRecord(null, row)) return 100;
-    if ((rawStatus === 'active' || row.is_active === true) && isUnexpired) return 80;
+    if ((rawStatus === 'active' || (rawStatus === '' && row.is_active === true)) && isUnexpired && paymentVerified && approved) return 80;
     if (rawStatus === 'pending_activation' || rawStatus === 'pending') return 50;
     if (rawStatus === 'expired' || !isUnexpired) return 30;
-    if (rawStatus === 'cancelled' || rawStatus === 'revoked') return 10;
+    if (rawStatus === 'cancelled' || rawStatus === 'revoked' || rawStatus === 'suspended') return 10;
     return 0;
   };
   return [...rows].sort((a, b) => scoreRow(b) - scoreRow(a))[0] || null;
@@ -265,6 +469,8 @@ function evaluateDirectAccountState({ auth, profile, licenseRows, workspaceCount
       workspaceCount: Number(workspaceCount || 0),
       entitlements: computeEntitlements('active_lifetime', 'professional'),
       beacon: { status: 'authorized', maxDevices: 5, activeDevices: [] },
+      paymentVerified: true,
+      approved: true,
     };
     const devSnap = applyDeveloperExemption(baseDev);
     devSnap.offlineGraceUntil = computeOfflineGraceUntil(devSnap, nowMs);
@@ -285,6 +491,8 @@ function evaluateDirectAccountState({ auth, profile, licenseRows, workspaceCount
   let billingCycle = trialActive ? 'trial' : null;
   let expiresAt = trialEnd;
   let startsAt = trialStart;
+  let paymentVerified = false;
+  let approved = trialActive;
 
   if (licRow) {
     const rawStatus = String(licRow.status || licRow.license_status || '').trim().toLowerCase();
@@ -293,26 +501,30 @@ function evaluateDirectAccountState({ auth, profile, licenseRows, workspaceCount
     const paidPlan = normalizedPlan === 'professional' ? 'professional' : 'standard';
     const licExpMs = licRow.expires_at ? Date.parse(licRow.expires_at) : NaN;
     const isExpiredByTime = rawCycle !== 'lifetime' && !Number.isNaN(licExpMs) && licExpMs <= nowMs;
+    const payCheck = isLicenseRowPaidAndApproved(licRow);
+    paymentVerified = payCheck.paymentVerified;
+    approved = payCheck.approved;
 
-    if (rawStatus === 'revoked') {
+    if (rawStatus === 'revoked' || rawStatus === 'suspended') {
       lifecycleState = 'revoked';
       plan = paidPlan;
       billingCycle = rawCycle === 'yearly' || rawCycle === 'lifetime' ? rawCycle : 'monthly';
       startsAt = licRow.starts_at || licRow.created_at || startsAt;
       expiresAt = licRow.expires_at || null;
-    } else if (rawStatus === 'cancelled') {
+    } else if (rawStatus === 'cancelled' || rawStatus === 'canceled') {
       lifecycleState = 'cancelled';
       plan = paidPlan;
       billingCycle = rawCycle === 'yearly' || rawCycle === 'lifetime' ? rawCycle : 'monthly';
       startsAt = licRow.starts_at || licRow.created_at || startsAt;
       expiresAt = licRow.expires_at || null;
-    } else if (rawStatus === 'pending_activation' || rawStatus === 'pending') {
+    } else if (!paymentVerified || !approved || rawStatus === 'pending_activation' || rawStatus === 'pending') {
       if (trialActive) {
         lifecycleState = 'trial';
         plan = 'trial';
         billingCycle = 'trial';
         startsAt = trialStart;
         expiresAt = trialEnd;
+        approved = true;
       } else {
         lifecycleState = 'pending_activation';
         plan = paidPlan;
@@ -326,7 +538,7 @@ function evaluateDirectAccountState({ auth, profile, licenseRows, workspaceCount
       billingCycle = rawCycle === 'yearly' || rawCycle === 'lifetime' ? rawCycle : 'monthly';
       startsAt = licRow.starts_at || licRow.created_at || startsAt;
       expiresAt = licRow.expires_at || null;
-    } else if (rawStatus === 'active' || licRow.is_active === true) {
+    } else if ((rawStatus === 'active' || (rawStatus === '' && licRow.is_active === true)) && paymentVerified && approved) {
       plan = paidPlan;
       if (rawCycle === 'lifetime') {
         lifecycleState = 'active_lifetime';
@@ -369,6 +581,8 @@ function evaluateDirectAccountState({ auth, profile, licenseRows, workspaceCount
       maxDevices: entitlements.maxDevices,
       activeDevices: [],
     },
+    paymentVerified,
+    approved,
   };
   snapshot.offlineGraceUntil = computeOfflineGraceUntil(snapshot, nowMs);
   return snapshot;
@@ -457,18 +671,23 @@ async function verifyAuthUser(fetcher, config, token) {
   };
 }
 
+/**
+ * Persists ONLY a server-signed ECDSA entitlement token to disk.
+ * Never self-signs local data with a hostname-derived secret.
+ */
 function saveOfflineEnvelope(app, userId, snapshot) {
   try {
+    if (!snapshot || !snapshot.entitlementToken || !String(snapshot.entitlementToken).startsWith('v2.')) {
+      return;
+    }
     const filePath = getCacheFilePath(app);
-    const offlineGraceUntil = snapshot.offlineGraceUntil || computeOfflineGraceUntil(snapshot);
-    const payload = {
+    const envelope = {
+      v: 2,
       userId,
       cachedAt: new Date().toISOString(),
-      offlineGraceUntil,
-      snapshot: { ...snapshot, offlineGraceUntil },
+      entitlementToken: String(snapshot.entitlementToken),
     };
-    const signature = signEnvelopePayload(userId, payload);
-    fs.writeFileSync(filePath, JSON.stringify({ payload, signature }), { encoding: 'utf8', mode: 0o600 });
+    fs.writeFileSync(filePath, JSON.stringify(envelope), { encoding: 'utf8', mode: 0o600 });
   } catch {
     // Non-fatal local cache write error
   }
@@ -485,7 +704,7 @@ function clearOfflineEnvelope(app) {
   }
 }
 
-function readOfflineEnvelope(app, expectedUserId, nowMs = Date.now()) {
+function readOfflineEnvelope(app, expectedUserId, nowMs = Date.now(), options = {}) {
   try {
     const filePath = getCacheFilePath(app);
     if (!fs.existsSync(filePath)) {
@@ -493,59 +712,38 @@ function readOfflineEnvelope(app, expectedUserId, nowMs = Date.now()) {
     }
     const raw = fs.readFileSync(filePath, 'utf8');
     const parsed = JSON.parse(raw);
-    if (!parsed || !parsed.payload || !parsed.signature) {
+    if (!parsed || typeof parsed.entitlementToken !== 'string') {
       return { valid: false, reason: 'invalid_signature' };
     }
-    const { payload, signature } = parsed;
-    if (!expectedUserId || payload.userId !== expectedUserId || !payload.snapshot || payload.snapshot.userId !== expectedUserId) {
+    if (!expectedUserId || parsed.userId !== expectedUserId) {
       return { valid: false, reason: 'user_mismatch' };
     }
-    if (!verifyEnvelopeSignature(expectedUserId, payload, signature)) {
-      return { valid: false, reason: 'invalid_signature' };
-    }
 
-    const snap = applyDeveloperExemption({
-      ...payload.snapshot,
-      entitlements: computeEntitlements(payload.snapshot.lifecycleState, normalizePlanId(payload.snapshot.plan)),
+    const verification = verifySignedEntitlementToken(parsed.entitlementToken, expectedUserId, {
+      publicKeyPem: options.publicKeyPem,
+      nowMs,
+      lastObservedMs: options.lastObservedMs,
+      allowInactive: false,
+      enforceOfflineGrace: true,
     });
 
-    if (!snap.isDeveloper) {
-      if (
-        snap.lifecycleState === 'expired' ||
-        snap.lifecycleState === 'cancelled' ||
-        snap.lifecycleState === 'revoked' ||
-        snap.lifecycleState === 'no_paid_license' ||
-        snap.lifecycleState === 'pending_activation'
-      ) {
-        return { valid: false, reason: 'inactive_license', snapshot: snap };
-      }
-
-      if (snap.billingCycle !== 'lifetime' && snap.expiresAt) {
-        const expMs = Date.parse(snap.expiresAt);
-        if (!Number.isNaN(expMs) && nowMs >= expMs) {
-          return {
-            valid: false,
-            reason: 'license_expired',
-            snapshot: {
-              ...snap,
-              lifecycleState: 'expired',
-              entitlements: computeEntitlements('expired', snap.plan),
-            },
-          };
-        }
-      }
+    if (!verification.valid || !verification.claims) {
+      const claimSnap = verification.claims
+        ? buildSnapshotFromVerifiedClaims(verification.claims, parsed.entitlementToken)
+        : undefined;
+      return {
+        valid: false,
+        reason: verification.reason || 'invalid_signature',
+        snapshot:
+          verification.reason === 'license_expired' && claimSnap
+            ? { ...claimSnap, lifecycleState: 'expired', entitlements: computeEntitlements('expired', claimSnap.plan) }
+            : claimSnap,
+        offlineGraceUntil: verification.claims ? verification.claims.offlineGraceUntil : null,
+      };
     }
 
-    const graceIso = payload.offlineGraceUntil || snap.offlineGraceUntil || null;
-    if (!graceIso) {
-      return { valid: false, reason: 'offline_grace_expired', snapshot: snap };
-    }
-    const graceMs = Date.parse(graceIso);
-    if (Number.isNaN(graceMs) || nowMs >= graceMs) {
-      return { valid: false, reason: 'offline_grace_expired', snapshot: snap, offlineGraceUntil: graceIso };
-    }
-
-    return { valid: true, snapshot: snap, offlineGraceUntil: graceIso };
+    const snap = buildSnapshotFromVerifiedClaims(verification.claims, parsed.entitlementToken);
+    return { valid: true, snapshot: snap, offlineGraceUntil: verification.claims.offlineGraceUntil || null };
   } catch {
     return { valid: false, reason: 'no_cache' };
   }
@@ -609,6 +807,42 @@ async function fetchDirectSupabaseSnapshot(fetcher, config, token, auth) {
   return evaluateDirectAccountState({ auth, profile, licenseRows, workspaceCount });
 }
 
+async function ensureBackendPublicKey(fetcher, apiBaseUrl) {
+  const pinned = getPinnedPublicKeyPem();
+  if (pinned) return pinned;
+  if (!apiBaseUrl) return null;
+  try {
+    const res = await supabaseJsonFetch(fetcher, `${apiBaseUrl}/api/license/public-key`, {
+      Accept: 'application/json',
+    });
+    if (res.ok && res.data && res.data.success && typeof res.data.publicKeyPem === 'string') {
+      setRuntimePublicKeyPem(res.data.publicKeyPem);
+      return getPinnedPublicKeyPem();
+    }
+  } catch {}
+  return null;
+}
+
+async function callTrustedBackendLicenseApi(fetcher, apiBaseUrl, endpointPath, token, bodyObj) {
+  if (!apiBaseUrl) return null;
+  try {
+    const res = await supabaseJsonFetch(
+      fetcher,
+      `${apiBaseUrl}${endpointPath}`,
+      {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      'POST',
+      bodyObj
+    );
+    return res;
+  } catch {
+    return { ok: false, status: 0, data: null, isNetworkFailure: true };
+  }
+}
+
 function registerLicenseHandlers(ipcMain, app, net) {
   const fetcher = getFetcher(net);
 
@@ -618,60 +852,59 @@ function registerLicenseHandlers(ipcMain, app, net) {
   });
 
   ipcMain.handle('license:status', async (_event, payload = {}) => {
-    const { token, supabaseUrl, supabaseAnonKey, deviceFingerprint, deviceName, offlineHint } = payload || {};
+    const { token, supabaseUrl, supabaseAnonKey, apiBaseUrl, deviceFingerprint, deviceName, offlineHint } = payload || {};
     if (!token || typeof token !== 'string') {
       return { success: false, code: 'UNAUTHENTICATED', error: 'Authentication required.' };
     }
 
-    let config;
+    const trustedApiBase = validateApiBaseUrl(apiBaseUrl);
+    let config = null;
     try {
       config = validateSupabaseConfig(supabaseUrl, supabaseAnonKey);
     } catch (err) {
-      return { success: false, code: 'INVALID_CONFIG', error: err.message };
-    }
-
-    if (!offlineHint) {
-      try {
-        const auth = await verifyAuthUser(fetcher, config, token);
-        if (!auth) {
-          return { success: false, code: 'UNAUTHENTICATED', error: 'Invalid or expired session.' };
-        }
-
-        // Try authoritative RPC first
-        const rpcRes = await supabaseJsonFetch(
-          fetcher,
-          `${config.url}/rest/v1/rpc/get_account_license_state`,
-          {
-            apikey: config.anonKey,
-            Authorization: `Bearer ${token}`,
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-          },
-          'POST',
-          {
-            p_device_fingerprint: deviceFingerprint ? String(deviceFingerprint).slice(0, 128) : null,
-            p_device_name: deviceName ? String(deviceName).slice(0, 120) : null,
-            p_record_beacon: true,
-          }
-        );
-
-        let snapshot = null;
-        if (rpcRes.ok && rpcRes.data && typeof rpcRes.data === 'object') {
-          snapshot = coerceRpcSnapshot(rpcRes.data, auth);
-        }
-
-        if (!snapshot) {
-          snapshot = await fetchDirectSupabaseSnapshot(fetcher, config, token, auth);
-        }
-
-        saveOfflineEnvelope(app, auth.userId, snapshot);
-        return { success: true, snapshot, offlineFallback: false };
-      } catch {
-        // Network failure -> fall through to offline envelope validation
+      if (!trustedApiBase) {
+        return { success: false, code: 'INVALID_CONFIG', error: err.message };
       }
     }
 
-    // Attempt offline verification using userId extracted safely from JWT sub claim only for cache lookup
+    // 1. Online verification via trusted backend API (returns ES256 signed entitlementToken)
+    if (!offlineHint && trustedApiBase) {
+      const apiRes = await callTrustedBackendLicenseApi(fetcher, trustedApiBase, '/api/license/status', token, {
+        deviceFingerprint: deviceFingerprint ? String(deviceFingerprint).slice(0, 128) : null,
+        deviceName: deviceName ? String(deviceName).slice(0, 120) : null,
+      });
+      if (apiRes && apiRes.ok && apiRes.data && apiRes.data.success && apiRes.data.snapshot) {
+        const snap = apiRes.data.snapshot;
+        const pubKey = await ensureBackendPublicKey(fetcher, trustedApiBase);
+        const check = verifySignedEntitlementToken(snap.entitlementToken, snap.userId, {
+          publicKeyPem: pubKey,
+          allowInactive: true,
+          enforceOfflineGrace: false,
+        });
+        if (check.valid && check.claims) {
+          const verifiedSnap = buildSnapshotFromVerifiedClaims(check.claims, snap.entitlementToken);
+          verifiedSnap.beacon.activeDevices = Array.isArray(snap.beacon && snap.beacon.activeDevices)
+            ? snap.beacon.activeDevices
+            : [];
+          saveOfflineEnvelope(app, verifiedSnap.userId, verifiedSnap);
+          return { success: true, snapshot: verifiedSnap, offlineFallback: false };
+        }
+        return {
+          success: false,
+          code: 'INVALID_ENTITLEMENT_SIGNATURE',
+          error: 'Server license response failed cryptographic signature verification.',
+        };
+      }
+      if (apiRes && !apiRes.isNetworkFailure && apiRes.status >= 400 && apiRes.status < 500) {
+        return {
+          success: false,
+          code: (apiRes.data && apiRes.data.code) || 'VERIFICATION_REJECTED',
+          error: (apiRes.data && apiRes.data.error) || 'Account license verification failed.',
+        };
+      }
+    }
+
+    // 2. Cryptographically verified offline entitlement token check (strictly user-scoped)
     let expectedUserId = null;
     try {
       const parts = token.split('.');
@@ -698,11 +931,15 @@ function registerLicenseHandlers(ipcMain, app, net) {
       code:
         offlineValidation.reason === 'offline_grace_expired'
           ? 'OFFLINE_GRACE_EXPIRED'
+          : offlineValidation.reason === 'clock_tampered'
+          ? 'CLOCK_TAMPERED'
           : 'OFFLINE_UNVERIFIED',
       error:
         offlineValidation.reason === 'offline_grace_expired'
           ? 'Your 7-day offline verification window has ended. Connect to the internet to revalidate your license.'
-          : 'Internet connection is required to verify your account license.',
+          : offlineValidation.reason === 'clock_tampered'
+          ? 'System clock rollback detected. Restore accurate date & time and reconnect to verify your license.'
+          : 'Internet connection to ZenterPrime licensing server is required to verify your account license.',
       offlineFallback: true,
       offlineValidation,
       isNetworkFailure: true,
@@ -710,8 +947,7 @@ function registerLicenseHandlers(ipcMain, app, net) {
   });
 
   ipcMain.handle('license:activate', async (_event, payload = {}) => {
-    const { token, supabaseUrl, supabaseAnonKey, licenseKey, deviceFingerprint, deviceName, forceTransfer } =
-      payload || {};
+    const { token, apiBaseUrl, licenseKey, deviceFingerprint, deviceName, forceTransfer } = payload || {};
     if (!token || typeof token !== 'string') {
       return { success: false, code: 'UNAUTHENTICATED', error: 'Authentication required.' };
     }
@@ -720,176 +956,121 @@ function registerLicenseHandlers(ipcMain, app, net) {
       return { success: false, code: 'INVALID_KEY_FORMAT', error: 'Invalid license activation key format.' };
     }
 
-    let config;
-    try {
-      config = validateSupabaseConfig(supabaseUrl, supabaseAnonKey);
-    } catch (err) {
-      return { success: false, code: 'INVALID_CONFIG', error: err.message };
-    }
-
-    try {
-      const auth = await verifyAuthUser(fetcher, config, token);
-      if (!auth) {
-        return { success: false, code: 'UNAUTHENTICATED', error: 'Invalid or expired session.' };
-      }
-
-      const rpcRes = await supabaseJsonFetch(
-        fetcher,
-        `${config.url}/rest/v1/rpc/activate_account_license`,
-        {
-          apikey: config.anonKey,
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
-        'POST',
-        {
-          p_license_key: cleanKey,
-          p_device_fingerprint: deviceFingerprint ? String(deviceFingerprint).slice(0, 128) : null,
-          p_device_name: deviceName ? String(deviceName).slice(0, 120) : null,
-          p_force_transfer: Boolean(forceTransfer),
-        }
-      );
-
-      if (rpcRes.ok && rpcRes.data && rpcRes.data.success && rpcRes.data.snapshot) {
-        const snap = coerceRpcSnapshot(rpcRes.data.snapshot, auth);
-        if (snap) {
-          saveOfflineEnvelope(app, auth.userId, snap);
-          return { success: true, snapshot: snap };
-        }
-      }
-
-      if (rpcRes.data && rpcRes.data.error) {
-        return {
-          success: false,
-          code: rpcRes.data.code || 'ACTIVATION_FAILED',
-          error: String(rpcRes.data.error),
-        };
-      }
-
+    const trustedApiBase = validateApiBaseUrl(apiBaseUrl);
+    if (!trustedApiBase) {
       return {
         success: false,
-        code: 'ACTIVATION_UNAVAILABLE',
-        error: 'License activation RPC is unavailable. Please ensure the ZenterPrime licensing schema is deployed.',
-      };
-    } catch {
-      return {
-        success: false,
-        code: 'NETWORK_ERROR',
-        error: 'Unable to reach licensing service. Please check your internet connection.',
-        isNetworkFailure: true,
+        code: 'BACKEND_URL_REQUIRED',
+        error: 'Trusted ZenterPrime licensing server URL is required to activate a license key.',
       };
     }
+
+    const apiRes = await callTrustedBackendLicenseApi(fetcher, trustedApiBase, '/api/license/activate', token, {
+      licenseKey: cleanKey,
+      deviceFingerprint: deviceFingerprint ? String(deviceFingerprint).slice(0, 128) : null,
+      deviceName: deviceName ? String(deviceName).slice(0, 120) : null,
+      forceTransfer: Boolean(forceTransfer),
+    });
+
+    if (apiRes && apiRes.ok && apiRes.data && apiRes.data.success && apiRes.data.snapshot) {
+      const snap = apiRes.data.snapshot;
+      const pubKey = await ensureBackendPublicKey(fetcher, trustedApiBase);
+      const check = verifySignedEntitlementToken(snap.entitlementToken, snap.userId, {
+        publicKeyPem: pubKey,
+        allowInactive: true,
+        enforceOfflineGrace: false,
+      });
+      if (check.valid && check.claims) {
+        const verifiedSnap = buildSnapshotFromVerifiedClaims(check.claims, snap.entitlementToken);
+        saveOfflineEnvelope(app, verifiedSnap.userId, verifiedSnap);
+        return { success: true, snapshot: verifiedSnap };
+      }
+      return {
+        success: false,
+        code: 'INVALID_ENTITLEMENT_SIGNATURE',
+        error: 'Activation response failed cryptographic verification.',
+      };
+    }
+
+    return {
+      success: false,
+      code: (apiRes && apiRes.data && apiRes.data.code) || 'ACTIVATION_FAILED',
+      error: (apiRes && apiRes.data && apiRes.data.error) || 'License activation failed.',
+      isNetworkFailure: Boolean(apiRes && apiRes.isNetworkFailure),
+    };
   });
 
   ipcMain.handle('license:heartbeat', async (_event, payload = {}) => {
-    const { token, supabaseUrl, supabaseAnonKey, deviceFingerprint, deviceName } = payload || {};
+    const { token, apiBaseUrl, deviceFingerprint, deviceName } = payload || {};
     if (!token || typeof token !== 'string') {
       return { success: false, code: 'UNAUTHENTICATED', error: 'Authentication required.' };
     }
-
-    let config;
-    try {
-      config = validateSupabaseConfig(supabaseUrl, supabaseAnonKey);
-    } catch (err) {
-      return { success: false, code: 'INVALID_CONFIG', error: err.message };
+    const trustedApiBase = validateApiBaseUrl(apiBaseUrl);
+    if (!trustedApiBase) {
+      return { success: false, code: 'BACKEND_URL_REQUIRED', error: 'Licensing server URL unavailable.' };
     }
 
-    try {
-      const auth = await verifyAuthUser(fetcher, config, token);
-      if (!auth) {
-        return { success: false, code: 'UNAUTHENTICATED', error: 'Invalid or expired session.' };
+    const apiRes = await callTrustedBackendLicenseApi(fetcher, trustedApiBase, '/api/license/beacon/heartbeat', token, {
+      deviceFingerprint: deviceFingerprint ? String(deviceFingerprint).slice(0, 128) : null,
+      deviceName: deviceName ? String(deviceName).slice(0, 120) : null,
+    });
+    if (apiRes && apiRes.ok && apiRes.data && apiRes.data.success && apiRes.data.snapshot) {
+      const snap = apiRes.data.snapshot;
+      const pubKey = await ensureBackendPublicKey(fetcher, trustedApiBase);
+      const check = verifySignedEntitlementToken(snap.entitlementToken, snap.userId, {
+        publicKeyPem: pubKey,
+        allowInactive: true,
+        enforceOfflineGrace: false,
+      });
+      if (check.valid && check.claims) {
+        const verifiedSnap = buildSnapshotFromVerifiedClaims(check.claims, snap.entitlementToken);
+        saveOfflineEnvelope(app, verifiedSnap.userId, verifiedSnap);
+        return { success: true, snapshot: verifiedSnap };
       }
-
-      const rpcRes = await supabaseJsonFetch(
-        fetcher,
-        `${config.url}/rest/v1/rpc/get_account_license_state`,
-        {
-          apikey: config.anonKey,
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
-        'POST',
-        {
-          p_device_fingerprint: deviceFingerprint ? String(deviceFingerprint).slice(0, 128) : null,
-          p_device_name: deviceName ? String(deviceName).slice(0, 120) : null,
-          p_record_beacon: true,
-        }
-      );
-
-      let snapshot = null;
-      if (rpcRes.ok && rpcRes.data && typeof rpcRes.data === 'object') {
-        snapshot = coerceRpcSnapshot(rpcRes.data, auth);
-      }
-      if (!snapshot) {
-        snapshot = await fetchDirectSupabaseSnapshot(fetcher, config, token, auth);
-      }
-
-      saveOfflineEnvelope(app, auth.userId, snapshot);
-      return { success: true, snapshot };
-    } catch {
-      return { success: false, code: 'NETWORK_ERROR', error: 'Heartbeat failed.', isNetworkFailure: true };
     }
+    return {
+      success: false,
+      code: (apiRes && apiRes.data && apiRes.data.code) || 'NETWORK_ERROR',
+      error: (apiRes && apiRes.data && apiRes.data.error) || 'Heartbeat failed.',
+      isNetworkFailure: Boolean(apiRes && apiRes.isNetworkFailure),
+    };
   });
 
   ipcMain.handle('license:transfer', async (_event, payload = {}) => {
-    const { token, supabaseUrl, supabaseAnonKey, deviceFingerprint, deviceName, releaseDeviceId } = payload || {};
+    const { token, apiBaseUrl, deviceFingerprint, deviceName, releaseDeviceId } = payload || {};
     if (!token || typeof token !== 'string') {
       return { success: false, code: 'UNAUTHENTICATED', error: 'Authentication required.' };
     }
-
-    let config;
-    try {
-      config = validateSupabaseConfig(supabaseUrl, supabaseAnonKey);
-    } catch (err) {
-      return { success: false, code: 'INVALID_CONFIG', error: err.message };
+    const trustedApiBase = validateApiBaseUrl(apiBaseUrl);
+    if (!trustedApiBase) {
+      return { success: false, code: 'BACKEND_URL_REQUIRED', error: 'Licensing server URL unavailable.' };
     }
 
-    try {
-      const auth = await verifyAuthUser(fetcher, config, token);
-      if (!auth) {
-        return { success: false, code: 'UNAUTHENTICATED', error: 'Invalid or expired session.' };
+    const apiRes = await callTrustedBackendLicenseApi(fetcher, trustedApiBase, '/api/license/beacon/transfer', token, {
+      deviceFingerprint: deviceFingerprint ? String(deviceFingerprint).slice(0, 128) : null,
+      deviceName: deviceName ? String(deviceName).slice(0, 120) : null,
+      releaseDeviceId: isValidUuid(releaseDeviceId) ? releaseDeviceId : null,
+    });
+    if (apiRes && apiRes.ok && apiRes.data && apiRes.data.success && apiRes.data.snapshot) {
+      const snap = apiRes.data.snapshot;
+      const pubKey = await ensureBackendPublicKey(fetcher, trustedApiBase);
+      const check = verifySignedEntitlementToken(snap.entitlementToken, snap.userId, {
+        publicKeyPem: pubKey,
+        allowInactive: true,
+        enforceOfflineGrace: false,
+      });
+      if (check.valid && check.claims) {
+        const verifiedSnap = buildSnapshotFromVerifiedClaims(check.claims, snap.entitlementToken);
+        saveOfflineEnvelope(app, verifiedSnap.userId, verifiedSnap);
+        return { success: true, snapshot: verifiedSnap };
       }
-
-      const rpcRes = await supabaseJsonFetch(
-        fetcher,
-        `${config.url}/rest/v1/rpc/transfer_license_beacon`,
-        {
-          apikey: config.anonKey,
-          Authorization: `Bearer ${token}`,
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-        },
-        'POST',
-        {
-          p_device_fingerprint: deviceFingerprint ? String(deviceFingerprint).slice(0, 128) : null,
-          p_device_name: deviceName ? String(deviceName).slice(0, 120) : null,
-          p_release_device_id: isValidUuid(releaseDeviceId) ? releaseDeviceId : null,
-        }
-      );
-
-      if (rpcRes.ok && rpcRes.data && rpcRes.data.success && rpcRes.data.snapshot) {
-        const snap = coerceRpcSnapshot(rpcRes.data.snapshot, auth);
-        if (snap) {
-          saveOfflineEnvelope(app, auth.userId, snap);
-          return { success: true, snapshot: snap };
-        }
-      }
-
-      return {
-        success: false,
-        code: (rpcRes.data && rpcRes.data.code) || 'TRANSFER_FAILED',
-        error: (rpcRes.data && rpcRes.data.error) || 'Could not transfer license seat to this PC.',
-      };
-    } catch {
-      return {
-        success: false,
-        code: 'NETWORK_ERROR',
-        error: 'Unable to reach licensing service for transfer.',
-        isNetworkFailure: true,
-      };
     }
+    return {
+      success: false,
+      code: (apiRes && apiRes.data && apiRes.data.code) || 'TRANSFER_FAILED',
+      error: (apiRes && apiRes.data && apiRes.data.error) || 'Could not transfer license seat to this PC.',
+      isNetworkFailure: Boolean(apiRes && apiRes.isNetworkFailure),
+    };
   });
 }
 
@@ -900,6 +1081,10 @@ module.exports = {
   pickPrimaryLicenseRow,
   computeEntitlements,
   computeOfflineGraceUntil,
-  signEnvelopePayload,
-  verifyEnvelopeSignature,
+  verifySignedEntitlementToken,
+  buildSnapshotFromVerifiedClaims,
+  setRuntimePublicKeyPem,
+  saveOfflineEnvelope,
+  readOfflineEnvelope,
+  clearOfflineEnvelope,
 };

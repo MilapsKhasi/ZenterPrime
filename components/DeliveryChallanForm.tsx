@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Plus, Trash2, Save, Printer, Truck, Calendar, User, FileText, AlertTriangle, Package, ShoppingCart, Loader2 } from 'lucide-react';
+import { Plus, Trash2, Save, Printer, Share2, Truck, Calendar, User, FileText, AlertTriangle, Package, ShoppingCart, Loader2 } from 'lucide-react';
 import { supabase, getAuthUser } from '../lib/supabase';
 import { getActiveCompanyId, safeSupabaseSave, ensureParty, ensureStockItems, normalizeBill, fetchStockItemsWithBalance, isRejectedRecord } from '../utils/helpers';
 import Modal from './Modal';
@@ -7,6 +7,9 @@ import StockForm from './StockForm';
 import BillForm from './BillForm';
 import ItemSelectDropdown from './ItemSelectDropdown';
 import { InvoicePrintModal } from './InvoicePrintModal';
+import ShareModal from './ShareModal';
+import { buildDocumentShareMessage } from '../utils/whatsappShare';
+import { generateInvoicePdfFile } from '../utils/sharePdfGenerator';
 import { recordActivity } from '../utils/activityTracker';
 import { getDraft, saveDraft, clearDraft } from '../utils/draftManager';
 import { saveStockItemRecord } from '../utils/itemAlias';
@@ -61,6 +64,7 @@ export const DeliveryChallanForm: React.FC<DeliveryChallanFormProps> = ({
   const [isSaveAndNewSaving, setIsSaveAndNewSaving] = useState(false);
   const [isSaveAndPrintSaving, setIsSaveAndPrintSaving] = useState(false);
   const [showPrintModal, setShowPrintModal] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
 
   const [itemModal, setItemModal] = useState<{
     isOpen: boolean;
@@ -957,6 +961,17 @@ export const DeliveryChallanForm: React.FC<DeliveryChallanFormProps> = ({
 
         <button
           type="button"
+          onClick={() => setShowShareModal(true)}
+          disabled={saving || !partyName.trim()}
+          className="h-10 px-4 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 text-sm font-medium transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+          title="Share delivery challan on WhatsApp"
+        >
+          <Share2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+          <span>Share</span>
+        </button>
+
+        <button
+          type="button"
           onClick={() => setShowPrintModal(true)}
           disabled={saving}
           className="h-10 px-5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 text-sm font-medium transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
@@ -1033,6 +1048,63 @@ export const DeliveryChallanForm: React.FC<DeliveryChallanFormProps> = ({
           description: notes
         }}
       />
+
+      {showShareModal && (
+        <ShareModal
+          isOpen={showShareModal}
+          onClose={() => setShowShareModal(false)}
+          payload={{
+            title: `Share Delivery Challan${challanNumber ? ` #${challanNumber}` : ''}`,
+            documentType: 'Delivery Challan',
+            partyName,
+            partyPhone:
+              parties.find((p) => p.name?.trim().toLowerCase() === partyName.trim().toLowerCase())?.phone || '',
+            partyId:
+              parties.find((p) => p.name?.trim().toLowerCase() === partyName.trim().toLowerCase())?.id ?? null,
+            defaultMessage: buildDocumentShareMessage({
+              documentLabel: 'Delivery Challan',
+              docNumber: challanNumber || 'DRAFT',
+              date,
+              partyName,
+              grandTotal,
+              status: 'Dispatched',
+              companyName: activeCompany?.name
+            }),
+            generatePdfFile: () =>
+              generateInvoicePdfFile({
+                invoice: {
+                  date,
+                  challan_number: challanNumber || 'DRAFT',
+                  invoice_number: challanNumber || 'DRAFT',
+                  bill_number: challanNumber || 'DRAFT',
+                  customer_name: partyName,
+                  total_goods_value: grandTotal,
+                  grand_total: grandTotal,
+                  items: lineItems.map(i => ({
+                    itemName: i.item_name,
+                    hsnCode: i.hsn,
+                    qty: i.quantity,
+                    unit: i.unit,
+                    rate: i.rate,
+                    itemTotal: i.amount
+                  })),
+                  items_raw: {
+                    is_delivery_challan: true,
+                    vehicle_no: vehicleNo,
+                    driver_name: driverName,
+                    eway_bill_no: ewayBillNo,
+                    dispatch_destination: dispatchDestination,
+                    line_items: lineItems
+                  },
+                  description: notes
+                },
+                companyId: cid,
+                companyInfo: activeCompany,
+                parties
+              })
+          }}
+        />
+      )}
 
       {/* Stock Item Modal */}
       {itemModal.isOpen && (

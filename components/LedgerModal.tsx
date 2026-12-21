@@ -1,8 +1,11 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { X, ArrowUpRight, ArrowDownLeft, Calculator, Printer, History, Loader2 } from 'lucide-react';
+import { X, ArrowUpRight, ArrowDownLeft, Calculator, Printer, History, Loader2, Share2 } from 'lucide-react';
 import { formatCurrency, formatDate, getActiveCompanyId, normalizeBill, getEffectiveCompanyInfo, isTransactionForParty, isRejectedRecord } from '../utils/helpers';
 import { supabase } from '../lib/supabase';
 import PartyLedgerPrintModal from './PartyLedgerPrintModal';
+import ShareModal from './ShareModal';
+import { buildLedgerShareMessage } from '../utils/whatsappShare';
+import { generatePartyLedgerPdfFile } from '../utils/sharePdfGenerator';
 
 interface LedgerModalProps {
   isOpen: boolean;
@@ -16,6 +19,7 @@ const LedgerModal: React.FC<LedgerModalProps> = ({ isOpen, onClose, party, type 
   const [transactions, setTransactions] = useState<any[]>([]);
   const [companyInfo, setCompanyInfo] = useState<any>(null);
   const [isPrintModalOpen, setIsPrintModalOpen] = useState(false);
+  const [isShareOpen, setIsShareOpen] = useState(false);
   const cid = getActiveCompanyId();
 
   const handlePrint = () => {
@@ -348,6 +352,14 @@ const LedgerModal: React.FC<LedgerModalProps> = ({ isOpen, onClose, party, type 
             </div>
             <div className="flex items-center space-x-2 sm:space-x-3">
               <button 
+                type="button"
+                onClick={() => setIsShareOpen(true)}
+                className="flex items-center space-x-2 px-3 sm:px-4 py-2 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 transition-all cursor-pointer"
+              >
+                <Share2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <span className="hidden sm:inline">Share</span>
+              </button>
+              <button 
                 onClick={handlePrint}
                 className="flex items-center space-x-2 px-3 sm:px-4 py-2 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-700 transition-all cursor-pointer"
               >
@@ -454,6 +466,36 @@ const LedgerModal: React.FC<LedgerModalProps> = ({ isOpen, onClose, party, type 
         party={party}
         companyInfo={companyInfo}
         ledgerRows={ledgerRows}
+      />
+
+      <ShareModal
+        isOpen={isShareOpen}
+        onClose={() => setIsShareOpen(false)}
+        payload={
+          isShareOpen
+            ? {
+                title: `Share ${party.name} Ledger`,
+                documentType: 'Party Ledger',
+                partyName: party.name,
+                partyPhone: party.phone || '',
+                partyId: party.id || null,
+                defaultMessage: buildLedgerShareMessage({
+                  partyName: party.name,
+                  companyName: companyInfo?.name,
+                  totalDebit: totals.debit,
+                  totalCredit: totals.credit,
+                  closingBalance: finalBalance
+                }),
+                generatePdfFile: () =>
+                  generatePartyLedgerPdfFile({
+                    party,
+                    companyInfo,
+                    ledgerRows,
+                    companyId: cid
+                  })
+              }
+            : null
+        }
       />
     </>
   );

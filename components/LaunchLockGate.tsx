@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { Download, LogOut, ShieldCheck, Check } from 'lucide-react';
 import { supabase, realSupabase, readPersistedSupabaseSession } from '../lib/supabase';
 import { performAppSignOut } from '../lib/deviceAuth';
-import { isBuiltinDeveloperEmail, isDeveloperFlagEnabled } from '../lib/licensing';
+import { isDeveloperFlagEnabled } from '../lib/licensing';
 import { applyEditionTheme } from '../utils/themeHelper';
 import { HeaderBrandMark } from './DesktopWindowControls';
 import {
@@ -141,33 +141,20 @@ function resolveInitialSnapshot(): {
   const userId = String(persistedSession?.user?.id || '');
   const email = String(persistedSession?.user?.email || '').trim().toLowerCase();
 
-  // Built-in developer emails bypass immediately with zero flicker
-  if (isBuiltinDeveloperEmail(email)) {
-    const devPayload = createInitialLaunchPayload(userId, email, true, 0);
-    return {
-      phase: 'unlocked',
-      lockData: devPayload,
-      targetUnlockMs: Date.now(),
-      remainingMs: 0
-    };
-  }
-
-  // Restore exact persisted countdown across reloads, tab switches, or tab reopens
+  // Restore persisted countdown across reloads, tab switches, or tab reopens.
+  // Never trust locally persisted isDeveloper: true or isLocked: false as authorization.
   const saved = readPersistedLaunchState(userId || null);
   if (saved) {
-    if (saved.lockData.isDeveloper || !saved.lockData.isLocked) {
-      return {
-        phase: 'unlocked',
-        lockData: saved.lockData,
-        targetUnlockMs: saved.targetUnlockMs,
-        remainingMs: 0
-      };
-    }
-
     const remaining = Math.max(0, saved.targetUnlockMs - Date.now());
+    const sanitizedLockData: LaunchLockPayload = {
+      ...saved.lockData,
+      isDeveloper: false,
+      isLocked: true,
+      remainingMs: remaining
+    };
     return {
       phase: remaining === 0 && LAUNCH_PREVIEW_LAST_10_SECONDS ? 'cinematic' : 'counting',
-      lockData: saved.lockData,
+      lockData: sanitizedLockData,
       targetUnlockMs: saved.targetUnlockMs,
       remainingMs: remaining
     };
@@ -345,14 +332,7 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
       if (nextPayload.isDeveloper) {
         setLockData(nextPayload);
         setLaunchPhase('unlocked');
-        if (uid) {
-          writePersistedLaunchState({
-            userId: uid,
-            email: mail,
-            targetUnlockMs: Date.now(),
-            lockData: nextPayload
-          });
-        }
+        clearPersistedLaunchState();
         return;
       }
 
@@ -391,6 +371,9 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
 
       setLockData(enrichedPayload);
       setLiveRemainingMs(syncedRemaining);
+      if (syncedRemaining > 0 && !cinematicStartedRef.current) {
+        setLaunchPhase('counting');
+      }
 
       if (uid) {
         writePersistedLaunchState({
@@ -431,7 +414,7 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
             if (response.ok) {
               const json = await response.json();
               if (json?.success) {
-                const isDev = Boolean(json.isDeveloper) || isBuiltinDeveloperEmail(json.account?.email || fallbackEmail);
+                const isDev = isDeveloperFlagEnabled(json.isDeveloper);
                 const serverLocked = isDev ? false : Boolean(json.isLocked);
                 const serverRemaining = isDev ? 0 : Math.max(0, Number(json.remainingMs ?? 0));
 
@@ -464,40 +447,41 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
               }
             }
           } catch {
-            // Fall through to direct Supabase RPC / profile fallback
+            // Fall through to authenticated Supabase RPC fallback
           }
         }
 
-        // Direct Supabase fallback: check developer status in DB + Supabase timestamptz
-        let isDevFallback = isBuiltinDeveloperEmail(fallbackEmail);
-        if (!isDevFallback && fallbackUserId) {
+        // Direct Supabase fallback: accept developer status ONLY via authenticated Supabase RPC
+        // `get_my_launch_license_info` and fail closed on any error or invalid response.
+        let isDevFallback = false;
+        let rpcLicense: Record<string, any> | null = null;
+        if (accessToken && fallbackUserId) {
           try {
-            const { data: rpcInfo } = await realSupabase.rpc('get_my_launch_license_info');
-            if (rpcInfo && isDeveloperFlagEnabled(rpcInfo.isDeveloper)) {
-              isDevFallback = true;
-            }
-          } catch {}
-        }
-        if (!isDevFallback && fallbackUserId) {
-          try {
-            const [{ data: profRow }, { data: usrRow }] = await Promise.all([
-              supabase.from('profiles').select('is_developer, license_type').eq('id', fallbackUserId).maybeSingle(),
-              supabase.from('users').select('*').eq('id', fallbackUserId).maybeSingle()
-            ]);
+            const { data: rpcInfo, error: rpcInfoErr } = await realSupabase.rpc('get_my_launch_license_info');
             if (
-              isDeveloperFlagEnabled(profRow?.is_developer) ||
-              String(profRow?.license_type || '').trim().toLowerCase() === 'developer' ||
-              isDeveloperFlagEnabled(usrRow?.is_developer) ||
-              String(usrRow?.role || '').trim().toLowerCase() === 'developer'
+              !rpcInfoErr &&
+              rpcInfo &&
+              typeof rpcInfo === 'object' &&
+              !Array.isArray(rpcInfo) &&
+              rpcInfo.code !== 'UNAUTHENTICATED' &&
+              typeof rpcInfo.isDeveloper !== 'undefined'
             ) {
-              isDevFallback = true;
+              isDevFallback = isDeveloperFlagEnabled(rpcInfo.isDeveloper);
+              if (rpcInfo.license && typeof rpcInfo.license === 'object') {
+                rpcLicense = rpcInfo.license as Record<string, any>;
+              }
+            } else {
+              isDevFallback = false;
             }
-          } catch {}
+          } catch {
+            // Fail closed when RPC fails
+            isDevFallback = false;
+          }
         }
 
         let serverNowIso = new Date().toISOString();
         let serverRemaining = isDevFallback ? 0 : Math.max(0, LAUNCH_UNLOCK_AT_MS - Date.now());
-        let isLocked = isDevFallback ? false : Date.now() < LAUNCH_UNLOCK_AT_MS;
+        let isLocked = !isDevFallback;
 
         if (!isDevFallback) {
           try {
@@ -511,7 +495,7 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
               }
             }
           } catch {
-            // Keep fail-closed fallback
+            // Keep fail-closed fallback (isLocked remains true)
           }
         }
 
@@ -526,16 +510,16 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
             email: fallbackEmail
           },
           license: {
-            id: null,
-            email: fallbackEmail,
-            businessName: null,
-            plan: isDevFallback ? 'professional' : 'standard',
-            billingPeriod: isDevFallback ? 'lifetime' : 'monthly',
-            status: 'active',
-            activatedAt: null,
-            expiresAt: null,
-            createdAt: null,
-            plainLicenseKey: null
+            id: rpcLicense?.id ? String(rpcLicense.id) : null,
+            email: String(rpcLicense?.email || fallbackEmail),
+            businessName: rpcLicense?.businessName ? String(rpcLicense.businessName) : null,
+            plan: rpcLicense?.plan ? String(rpcLicense.plan) : (isDevFallback ? 'professional' : 'standard'),
+            billingPeriod: rpcLicense?.billingPeriod ? String(rpcLicense.billingPeriod) : (isDevFallback ? 'lifetime' : 'monthly'),
+            status: rpcLicense?.status ? String(rpcLicense.status) : 'active',
+            activatedAt: rpcLicense?.activatedAt ? String(rpcLicense.activatedAt) : null,
+            expiresAt: rpcLicense?.expiresAt ? String(rpcLicense.expiresAt) : null,
+            createdAt: rpcLicense?.createdAt ? String(rpcLicense.createdAt) : null,
+            plainLicenseKey: rpcLicense?.plainLicenseKey ? String(rpcLicense.plainLicenseKey) : null
           }
         };
 

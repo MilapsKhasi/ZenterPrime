@@ -1,7 +1,7 @@
 {
   "name": "purchase-master",
   "productName": "ZenterPrime",
-  "version": "7.4.5",
+  "version": "7.4.6",
   "private": true,
   "type": "module",
   "main": "electron/main.cjs",
@@ -60,7 +60,10 @@
     "files": [
       "dist/**/*",
       "electron/**/*",
-      "package.json"
+      "package.json",
+      "!data/**",
+      "!**/security_store.json",
+      "!**/.env*"
     ],
     "win": {
       "icon": "electron/icon.ico",

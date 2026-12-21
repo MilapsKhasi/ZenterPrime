@@ -16,7 +16,7 @@ UPDATE public.profiles
        trial_end = COALESCE(trial_end, COALESCE(trial_start, created_at, now()) + interval '14 days')
  WHERE trial_start IS NULL OR trial_end IS NULL;
 
--- Prevent regular authenticated clients from self-escalating is_developer or license_type = 'developer'
+-- Prevent regular authenticated clients from self-escalating developer/license fields or tampering with trial dates
 CREATE OR REPLACE FUNCTION public._protect_profile_developer_flag()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -25,6 +25,8 @@ SET search_path = public
 AS $$
 DECLARE
   v_jwt_role text := coalesce(current_setting('request.jwt.claim.role', true), '');
+  v_new_type text := lower(coalesce(NEW.license_type, ''));
+  v_old_type text := lower(coalesce(OLD.license_type, ''));
 BEGIN
   -- Allow postgres superuser / SQL Editor / service_role administrative operations
   IF v_jwt_role = '' OR v_jwt_role = 'service_role' THEN
@@ -33,17 +35,40 @@ BEGIN
 
   IF TG_OP = 'INSERT' THEN
     NEW.is_developer := false;
-    IF lower(coalesce(NEW.license_type, '')) = 'developer' THEN
+    NEW.trial_start := now();
+    NEW.trial_end := now() + interval '14 days';
+    NEW.license_status := 'active';
+    IF v_new_type NOT IN ('evaluation', 'trial', 'trial_standard', 'trial_professional') THEN
       NEW.license_type := 'evaluation';
     END IF;
     RETURN NEW;
   END IF;
 
+  -- Prevent client tampering with developer flag
   IF NEW.is_developer IS DISTINCT FROM OLD.is_developer THEN
     NEW.is_developer := OLD.is_developer;
   END IF;
 
-  IF lower(coalesce(NEW.license_type, '')) = 'developer' AND lower(coalesce(OLD.license_type, '')) <> 'developer' THEN
+  -- Prevent client tampering with trial countdown dates or license_status (unless server-marked developer)
+  IF COALESCE(OLD.is_developer, false) = false THEN
+    IF NEW.trial_start IS DISTINCT FROM OLD.trial_start THEN
+      NEW.trial_start := OLD.trial_start;
+    END IF;
+    IF NEW.trial_end IS DISTINCT FROM OLD.trial_end THEN
+      NEW.trial_end := OLD.trial_end;
+    END IF;
+    IF NEW.license_status IS DISTINCT FROM OLD.license_status THEN
+      NEW.license_status := OLD.license_status;
+    END IF;
+    -- Clients may only switch between trial edition choices; never self-upgrade to paid/developer plans
+    IF NEW.license_type IS DISTINCT FROM OLD.license_type THEN
+      IF v_new_type NOT IN ('trial_standard', 'trial_professional', 'evaluation', 'trial') THEN
+        NEW.license_type := OLD.license_type;
+      END IF;
+    END IF;
+  END IF;
+
+  IF v_new_type = 'developer' AND v_old_type <> 'developer' THEN
     NEW.license_type := OLD.license_type;
   END IF;
 
@@ -289,6 +314,11 @@ DECLARE
   v_this_device_revoked boolean := false;
   v_workspace_count integer := 0;
   v_entitlements jsonb;
+  v_lic_json jsonb := NULL;
+  v_payment_status text := '';
+  v_approval_status text := '';
+  v_payment_verified boolean := false;
+  v_approved boolean := false;
 BEGIN
   IF v_uid IS NULL THEN
     RETURN jsonb_build_object('success', false, 'error', 'Authentication required.');
@@ -311,6 +341,18 @@ BEGIN
   -- Anchor trial dates strictly to backend account creation / profile trial_start (NEVER reset)
   v_trial_start := COALESCE(v_profile.trial_start, v_profile.created_at, v_user.created_at, v_now);
   v_trial_end := COALESCE(v_profile.trial_end, v_trial_start + interval '14 days');
+
+  -- Persist trial window server-side once if missing so re-logins always resume the same countdown
+  IF v_profile.id IS NULL THEN
+    INSERT INTO public.profiles (id, trial_start, trial_end, license_type, license_status, created_at)
+    VALUES (v_uid, v_trial_start, v_trial_end, 'evaluation', 'active', COALESCE(v_user.created_at, v_now))
+    ON CONFLICT (id) DO NOTHING;
+  ELSIF v_profile.trial_start IS NULL OR v_profile.trial_end IS NULL THEN
+    UPDATE public.profiles
+       SET trial_start = COALESCE(trial_start, v_trial_start),
+           trial_end = COALESCE(trial_end, v_trial_end)
+     WHERE id = v_uid;
+  END IF;
 
   -- Count non-deleted workspaces owned by this user
   SELECT count(*)::integer
@@ -440,11 +482,50 @@ BEGIN
       v_masked_key := regexp_replace(trim(v_lic.license_key), '^(.{0,4}).*(.{4})$', '\1-****-\2');
     END IF;
 
+    -- Inspect optional payment & approval columns safely via to_jsonb(v_lic)
+    v_lic_json := to_jsonb(v_lic);
+    v_payment_status := lower(trim(coalesce(
+      v_lic_json->>'payment_status',
+      v_lic_json->>'razorpay_payment_status',
+      v_lic_json->'metadata'->>'payment_status',
+      v_lic_json->'metadata'->>'razorpay_payment_status',
+      ''
+    )));
+    v_payment_verified := true;
+    IF lower(coalesce(v_lic_json->>'is_paid', '')) = 'false'
+       OR lower(coalesce(v_lic_json->>'payment_verified', '')) = 'false'
+       OR lower(coalesce(v_lic_json->'metadata'->>'is_paid', '')) = 'false'
+       OR lower(coalesce(v_lic_json->'metadata'->>'payment_verified', '')) = 'false' THEN
+      v_payment_verified := false;
+    ELSIF v_payment_status <> ''
+      AND v_payment_status NOT IN ('paid', 'captured', 'verified', 'succeeded', 'completed', 'settled', 'authorized_and_captured', 'success') THEN
+      v_payment_verified := false;
+    END IF;
+
+    v_approval_status := lower(trim(coalesce(
+      v_lic_json->>'approval_status',
+      v_lic_json->'metadata'->>'approval_status',
+      ''
+    )));
+    v_approved := true;
+    IF lower(coalesce(v_lic_json->>'is_approved', '')) = 'false'
+       OR lower(coalesce(v_lic_json->>'approved', '')) = 'false'
+       OR lower(coalesce(v_lic_json->'metadata'->>'is_approved', '')) = 'false'
+       OR lower(coalesce(v_lic_json->'metadata'->>'approved', '')) = 'false' THEN
+      v_approved := false;
+    ELSIF v_approval_status <> ''
+      AND v_approval_status NOT IN ('approved', 'active', 'verified', 'auto_approved') THEN
+      v_approved := false;
+    END IF;
+
     -- Determine authoritative status (transition expired paid plans automatically on backend)
-    IF lower(coalesce(v_lic.status, v_lic.license_status, '')) = 'revoked' THEN
+    IF lower(coalesce(v_lic.status, v_lic.license_status, '')) IN ('revoked', 'suspended') THEN
       v_lifecycle := 'revoked';
-    ELSIF lower(coalesce(v_lic.status, v_lic.license_status, '')) = 'cancelled' THEN
+      v_approved := false;
+    ELSIF lower(coalesce(v_lic.status, v_lic.license_status, '')) IN ('cancelled', 'canceled') THEN
       v_lifecycle := 'cancelled';
+    ELSIF NOT v_payment_verified OR NOT v_approved THEN
+      v_lifecycle := 'pending_activation';
     ELSIF lower(coalesce(v_lic.status, v_lic.license_status, '')) = 'pending_activation' AND COALESCE(v_lic.is_active, false) = false THEN
       v_lifecycle := 'pending_activation';
     ELSIF lower(coalesce(v_lic.status, v_lic.license_status, '')) = 'expired'
@@ -458,7 +539,9 @@ BEGIN
                updated_at = v_now
          WHERE id = v_lic.id;
       END IF;
-    ELSIF lower(coalesce(v_lic.status, v_lic.license_status, '')) = 'active' OR COALESCE(v_lic.is_active, false) = true THEN
+    ELSIF (lower(coalesce(v_lic.status, v_lic.license_status, '')) = 'active'
+           OR (coalesce(v_lic.status, '') = '' AND COALESCE(v_lic.is_active, false) = true))
+          AND v_payment_verified AND v_approved THEN
       v_lifecycle := CASE v_billing
         WHEN 'lifetime' THEN 'active_lifetime'
         WHEN 'yearly' THEN 'active_yearly'
@@ -477,6 +560,7 @@ BEGIN
       v_billing := 'trial';
       v_starts_at := v_trial_start;
       v_expires_at := v_trial_end;
+      v_approved := true;
     ELSIF v_lifecycle = 'no_paid_license' THEN
       v_starts_at := v_trial_start;
       v_expires_at := v_trial_end;
@@ -600,6 +684,8 @@ BEGIN
     'trialEnd', v_trial_end,
     'trialActive', (v_now < v_trial_end),
     'isDeveloper', v_is_developer,
+    'paymentVerified', v_payment_verified,
+    'approved', v_approved,
     'workspaceCount', v_workspace_count,
     'entitlements', v_entitlements,
     'beacon', jsonb_build_object(
@@ -665,13 +751,39 @@ BEGIN
     RETURN jsonb_build_object('success', false, 'code', 'KEY_NOT_FOUND', 'error', 'License activation key was not found. Please check for typos or contact support.');
   END IF;
 
-  -- Reject invalid lifecycle states
-  IF lower(coalesce(v_lic.status, '')) = 'revoked' THEN
+  -- Reject invalid lifecycle, payment, and approval states
+  IF lower(coalesce(v_lic.status, '')) IN ('revoked', 'suspended') THEN
     RETURN jsonb_build_object('success', false, 'code', 'LICENSE_REVOKED', 'error', 'This license key has been revoked and cannot be activated.');
   END IF;
 
-  IF lower(coalesce(v_lic.status, '')) = 'cancelled' THEN
+  IF lower(coalesce(v_lic.status, '')) IN ('cancelled', 'canceled') THEN
     RETURN jsonb_build_object('success', false, 'code', 'LICENSE_CANCELLED', 'error', 'This license subscription has been cancelled and cannot be activated.');
+  END IF;
+
+  IF lower(coalesce(to_jsonb(v_lic)->>'is_paid', '')) = 'false'
+     OR lower(coalesce(to_jsonb(v_lic)->>'payment_verified', '')) = 'false'
+     OR lower(coalesce(to_jsonb(v_lic)->'metadata'->>'payment_verified', '')) = 'false'
+     OR (
+       coalesce(to_jsonb(v_lic)->>'payment_status', to_jsonb(v_lic)->'metadata'->>'payment_status', '') <> ''
+       AND lower(trim(coalesce(to_jsonb(v_lic)->>'payment_status', to_jsonb(v_lic)->'metadata'->>'payment_status', '')))
+           NOT IN ('paid', 'captured', 'verified', 'succeeded', 'completed', 'settled', 'authorized_and_captured', 'success')
+     ) THEN
+    RETURN jsonb_build_object('success', false, 'code', 'PAYMENT_UNVERIFIED', 'error', 'Payment for this license has not been verified yet.');
+  END IF;
+
+  IF lower(coalesce(to_jsonb(v_lic)->>'is_approved', '')) = 'false'
+     OR lower(coalesce(to_jsonb(v_lic)->>'approved', '')) = 'false'
+     OR lower(coalesce(to_jsonb(v_lic)->'metadata'->>'approved', '')) = 'false'
+     OR (
+       coalesce(to_jsonb(v_lic)->>'approval_status', to_jsonb(v_lic)->'metadata'->>'approval_status', '') <> ''
+       AND lower(trim(coalesce(to_jsonb(v_lic)->>'approval_status', to_jsonb(v_lic)->'metadata'->>'approval_status', '')))
+           NOT IN ('approved', 'active', 'verified', 'auto_approved')
+     ) THEN
+    RETURN jsonb_build_object('success', false, 'code', 'LICENSE_UNAPPROVED', 'error', 'This license has not been approved yet.');
+  END IF;
+
+  IF lower(coalesce(v_lic.status, '')) NOT IN ('pending_activation', 'active') THEN
+    RETURN jsonb_build_object('success', false, 'code', 'LICENSE_INVALID_STATUS', 'error', 'This license key is not in an active or approved state.');
   END IF;
 
   IF lower(coalesce(v_lic.status, '')) = 'expired'

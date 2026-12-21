@@ -916,24 +916,28 @@ export const syncTransactionToCashbook = async (transaction: any) => {
       ? `${isSale ? 'Receipt' : 'Payment'} - Voucher ${bill_number} - Account: ${bill.items_raw?.payment_details?.[0]?.payment_method || 'Cash'} - ${vendor_name}`
       : `${isSale ? 'Sales' : 'Purchase'} - Bill ${bill_number} - ${vendor_name}`;
       
-    let incomeRows = []; let expenseRows = []; let cashbookId = null;
+    let incomeRows = []; let expenseRows = []; let cashbookId = null; let existingRaw: any = {};
     if (existing) {
       cashbookId = existing.id;
-      const raw = existing.raw_data || {};
-      incomeRows = Array.isArray(raw.incomeRows) ? raw.incomeRows : [];
-      expenseRows = Array.isArray(raw.expenseRows) ? raw.expenseRows : [];
+      existingRaw = existing.raw_data || {};
+      incomeRows = Array.isArray(existingRaw.incomeRows) ? existingRaw.incomeRows : [];
+      expenseRows = Array.isArray(existingRaw.expenseRows) ? existingRaw.expenseRows : [];
       
       const alreadyIn = [...incomeRows, ...expenseRows].some(r => r.particulars?.includes(isPaymentVoucher ? `Voucher ${bill_number}` : `Bill ${bill_number}`));
       if (alreadyIn) return;
     }
     const newRow = { id: Math.random().toString(36).substr(2, 9), particulars: entryLabel, amount: amount.toString() };
     if (isSale) incomeRows.push(newRow); else expenseRows.push(newRow);
+    const incTotal = incomeRows.reduce((acc: number, r: any) => acc + (Number(r.amount) || 0), 0);
+    const expTotal = expenseRows.reduce((acc: number, r: any) => acc + (Number(r.amount) || 0), 0);
+    const openingBal = Number(existingRaw.openingBalance) || 0;
+    const netBal = (openingBal - incTotal) + expTotal;
     const payload = {
       company_id, date,
-      income_total: incomeRows.reduce((acc: number, r: any) => acc + (Number(r.amount) || 0), 0),
-      expense_total: expenseRows.reduce((acc: number, r: any) => acc + (Number(r.amount) || 0), 0),
-      balance: incomeRows.reduce((acc: number, r: any) => acc + (Number(r.amount) || 0), 0) - expenseRows.reduce((acc: number, r: any) => acc + (Number(r.amount) || 0), 0),
-      raw_data: { incomeRows, expenseRows, date },
+      income_total: incTotal,
+      expense_total: expTotal,
+      balance: netBal,
+      raw_data: { ...existingRaw, incomeRows, expenseRows, date, openingBalance: openingBal, incomeTotal: incTotal, expenseTotal: expTotal, balance: netBal },
       is_deleted: false
     };
     if (cashbookId) {
@@ -971,11 +975,15 @@ export const unsyncTransactionFromCashbook = async (transaction: any) => {
       const { error } = await supabase.from('cashbooks').update({ is_deleted: true }).eq('id', existing.id);
       if (error) throw error;
     } else {
+      const incTotal = incomeRows.reduce((acc: number, r: any) => acc + (Number(r.amount) || 0), 0);
+      const expTotal = expenseRows.reduce((acc: number, r: any) => acc + (Number(r.amount) || 0), 0);
+      const openingBal = Number(raw.openingBalance) || 0;
+      const netBal = (openingBal - incTotal) + expTotal;
       const payload = {
-        income_total: incomeRows.reduce((acc: number, r: any) => acc + (Number(r.amount) || 0), 0),
-        expense_total: expenseRows.reduce((acc: number, r: any) => acc + (Number(r.amount) || 0), 0),
-        balance: incomeRows.reduce((acc: number, r: any) => acc + (Number(r.amount) || 0), 0) - expenseRows.reduce((acc: number, r: any) => acc + (Number(r.amount) || 0), 0),
-        raw_data: { incomeRows, expenseRows, date }
+        income_total: incTotal,
+        expense_total: expTotal,
+        balance: netBal,
+        raw_data: { ...raw, incomeRows, expenseRows, date, openingBalance: openingBal, incomeTotal: incTotal, expenseTotal: expTotal, balance: netBal }
       };
       const { error } = await supabase.from('cashbooks').update(payload).eq('id', existing.id);
       if (error) throw error;
@@ -1155,7 +1163,9 @@ export const enrichTransactionsWithMasterData = (
       ...tx,
       customer_name: customerName,
       vendor_name: vendorName,
-      party_name: matchedParty ? matchedParty.name : (tx.party_name || customerName)
+      party_name: matchedParty ? matchedParty.name : (tx.party_name || customerName),
+      party_phone: matchedParty?.phone || tx.party_phone || '',
+      party_id: matchedParty?.id || tx.party_id || pId || undefined
     };
   });
 };

@@ -21,12 +21,22 @@ interface StashedSessionReceipt {
   stashedAt: number;
 }
 
-const SESSION_RECEIPT_STORAGE_KEY = 'zenter_session_license_receipt';
+const LEGACY_SESSION_RECEIPT_STORAGE_KEY = 'zenter_session_license_receipt';
 let inMemoryReceipt: StashedSessionReceipt | null = null;
 
+function purgeLegacySessionStorageReceipt(): void {
+  if (typeof window !== 'undefined') {
+    try {
+      sessionStorage.removeItem(LEGACY_SESSION_RECEIPT_STORAGE_KEY);
+    } catch {
+      // Ignore storage access errors safely
+    }
+  }
+}
+
 /**
- * Stashes the entered plain-text license key strictly for the current browser tab session
- * (never in persistent localStorage) so the post-login receipt .txt download can include it.
+ * Keeps the entered license key strictly in ephemeral JS memory (never written to
+ * sessionStorage or localStorage) so an immediate post-login receipt download can include it.
  */
 export function stashSessionLicenseKeyForReceipt(params: {
   userId: string;
@@ -34,45 +44,22 @@ export function stashSessionLicenseKeyForReceipt(params: {
   plainLicenseKey?: string | null;
   autoDownload?: boolean;
 }): void {
-  const payload: StashedSessionReceipt = {
+  purgeLegacySessionStorageReceipt();
+  inMemoryReceipt = {
     userId: String(params.userId || '').trim(),
     email: String(params.email || '').trim().toLowerCase(),
     plainLicenseKey: params.plainLicenseKey ? String(params.plainLicenseKey).trim().toUpperCase() : null,
     autoDownload: Boolean(params.autoDownload),
     stashedAt: Date.now()
   };
-
-  inMemoryReceipt = payload;
-
-  if (typeof window !== 'undefined') {
-    try {
-      sessionStorage.setItem(SESSION_RECEIPT_STORAGE_KEY, JSON.stringify(payload));
-    } catch {
-      // Ignore sessionStorage quota or privacy-mode errors safely
-    }
-  }
 }
 
 export function readSessionLicenseKeyForReceipt(
   userId?: string | null,
   email?: string | null
 ): { plainLicenseKey: string | null; shouldAutoDownload: boolean } {
-  let candidate: StashedSessionReceipt | null = inMemoryReceipt;
-
-  if (!candidate && typeof window !== 'undefined') {
-    try {
-      const raw = sessionStorage.getItem(SESSION_RECEIPT_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          candidate = parsed as StashedSessionReceipt;
-          inMemoryReceipt = candidate;
-        }
-      }
-    } catch {
-      candidate = null;
-    }
-  }
+  purgeLegacySessionStorageReceipt();
+  const candidate = inMemoryReceipt;
 
   if (!candidate) {
     return { plainLicenseKey: null, shouldAutoDownload: false };
@@ -95,34 +82,15 @@ export function readSessionLicenseKeyForReceipt(
 }
 
 export function markSessionReceiptAutoDownloaded(): void {
+  purgeLegacySessionStorageReceipt();
   if (inMemoryReceipt) {
     inMemoryReceipt = { ...inMemoryReceipt, autoDownload: false };
-  }
-  if (typeof window !== 'undefined') {
-    try {
-      const raw = sessionStorage.getItem(SESSION_RECEIPT_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          parsed.autoDownload = false;
-          sessionStorage.setItem(SESSION_RECEIPT_STORAGE_KEY, JSON.stringify(parsed));
-        }
-      }
-    } catch {
-      // ignore
-    }
   }
 }
 
 export function clearSessionLicenseReceipt(): void {
   inMemoryReceipt = null;
-  if (typeof window !== 'undefined') {
-    try {
-      sessionStorage.removeItem(SESSION_RECEIPT_STORAGE_KEY);
-    } catch {
-      // ignore
-    }
-  }
+  purgeLegacySessionStorageReceipt();
 }
 
 function formatIstDateTime(iso?: string | null): string {

@@ -20,7 +20,6 @@ import {
   fetchAccountLicenseState,
   fetchAccountTrialPlan,
   isActivePaidLifecycleState,
-  isBuiltinDeveloperEmail,
   isDeveloperFlagEnabled,
   persistAccountTrialPlan,
   sendLicenseBeaconHeartbeat,
@@ -124,11 +123,11 @@ export const LicenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const lastUserIdRef = useRef<string | null>(null);
 
   const applySnapshotState = useCallback((userId: string, nextSnap: AccountLicenseSnapshot | null) => {
-    setSnapshot(nextSnap);
-    if (nextSnap && nextSnap.userId === userId) {
+    const hasVerifiedToken = Boolean(nextSnap?.entitlementToken && nextSnap.entitlementToken.startsWith('v2.'));
+    if (nextSnap && nextSnap.userId === userId && hasVerifiedToken) {
+      setSnapshot(nextSnap);
       setActiveRuntimeLicense(userId, nextSnap);
-      const isDevAccount =
-        isDeveloperFlagEnabled(nextSnap.isDeveloper) || isBuiltinDeveloperEmail(nextSnap.email);
+      const isDevAccount = isDeveloperFlagEnabled(nextSnap.isDeveloper);
       if (isDevAccount) {
         applyEditionTheme('developer', { isDeveloper: true });
       } else if (nextSnap.plan === 'professional') {
@@ -137,6 +136,7 @@ export const LicenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
         applyEditionTheme('standard');
       }
     } else {
+      setSnapshot(null);
       clearActiveRuntimeLicense();
       applyEditionTheme('standard');
     }
@@ -213,23 +213,18 @@ export const LicenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setOfflineValidation(result.offlineValidation || null);
         setLicenseError(null);
       } else {
-        // Fail safely without granting unauthorized paid access
+        // Fail closed: only surface a cryptographically verified snapshot (e.g. verified expired/grace-ended token)
         setOfflineFallback(Boolean(result.offlineFallback));
         setOfflineValidation(result.offlineValidation || null);
         setLicenseError(result.error || 'Unable to verify account license.');
-        if (result.offlineValidation?.snapshot && result.offlineValidation.snapshot.userId === currentUserId) {
-          const offlineSnap = result.offlineValidation.snapshot;
-          let effectiveSnap = offlineSnap;
-          if (!isDeveloperFlagEnabled(offlineSnap.isDeveloper) && offlineSnap.lifecycleState === 'trial') {
-            const chosen = await fetchAccountTrialPlan(currentUserId);
-            setTrialPlan(chosen);
-            setIsTrialPlanResolved(true);
-            effectiveSnap = applyTrialPlanToSnapshot(offlineSnap, chosen);
-          } else {
-            setTrialPlan(null);
-            setIsTrialPlanResolved(true);
-          }
-          applySnapshotState(currentUserId, effectiveSnap);
+        if (
+          result.offlineValidation?.snapshot &&
+          result.offlineValidation.snapshot.userId === currentUserId &&
+          result.offlineValidation.reason === 'license_expired'
+        ) {
+          setTrialPlan(null);
+          setIsTrialPlanResolved(true);
+          applySnapshotState(currentUserId, result.offlineValidation.snapshot);
         } else {
           setTrialPlan(null);
           setIsTrialPlanResolved(true);
@@ -238,8 +233,11 @@ export const LicenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     } catch (err: any) {
       console.error('[LicenseContext] License refresh error:', err);
-      setLicenseError('Unable to verify account license.');
+      setLicenseError('Unable to verify account license. Please reconnect and retry.');
+      setTrialPlan(null);
       setIsTrialPlanResolved(true);
+      // Fail closed on unexpected verification exception: clear any previous authorized state
+      applySnapshotState(currentUserId, null);
     } finally {
       setHasResolvedLicense(true);
       setLoading(false);
@@ -463,8 +461,10 @@ export const LicenseProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const isExpired =
     !isBackendDeveloper &&
     hasResolvedLicense &&
-    (isInactiveState || isOfflineGraceExpired);
-  const isReadOnly = !isBackendDeveloper && hasResolvedLicense && (isExpired || !effectiveEntitlements.canWrite);
+    (!snapshot || isInactiveState || isOfflineGraceExpired);
+  // Fail closed: block write operations until backend license verification succeeds
+  const isReadOnly =
+    !isBackendDeveloper && (!hasResolvedLicense || !snapshot || isExpired || !effectiveEntitlements.canWrite);
 
   const requiresTrialPlanSelection =
     !isBackendDeveloper &&

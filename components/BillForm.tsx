@@ -1,6 +1,6 @@
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Trash2, Loader2, ChevronDown, UserPlus, UserRoundPen, Undo2, Redo2, ToggleLeft, ToggleRight, FileText, Lock, Building2, Handshake, Printer, Crown } from 'lucide-react';
+import { Trash2, Loader2, ChevronDown, UserPlus, UserRoundPen, Undo2, Redo2, ToggleLeft, ToggleRight, FileText, Lock, Building2, Handshake, Printer, Share2, Crown } from 'lucide-react';
 import { getActiveCompanyId, formatDate, parseDateFromInput, safeSupabaseSave, getSelectedLedgerIds, syncTransactionToCashbook, ensureStockItems, ensureParty, normalizeBill, getAppSettings, formatCurrency, toDisplayValue, READONLY_LEDGERS, fetchStockItemsWithBalance, getEffectiveCompanyInfo, isRejectedRecord, getLinkedPaymentStatus } from '../utils/helpers';
 import { supabase, getAuthUser } from '../lib/supabase';
 import { runAccountingTransaction } from '../lib/offlineTransaction';
@@ -11,6 +11,9 @@ import ItemSelectDropdown from './ItemSelectDropdown';
 import PaymentModal from './PaymentModal';
 import { recordActivity } from '../utils/activityTracker';
 import { InvoicePrintModal } from './InvoicePrintModal';
+import ShareModal from './ShareModal';
+import { buildDocumentShareMessage } from '../utils/whatsappShare';
+import { generateInvoicePdfFile } from '../utils/sharePdfGenerator';
 import { getDraft, saveDraft, clearDraft } from '../utils/draftManager';
 import { saveStockItemRecord } from '../utils/itemAlias';
 import { useCompany } from '../context/CompanyContext';
@@ -111,11 +114,12 @@ const BillForm: React.FC<BillFormProps> = ({ initialData, onSubmit, onCancel, fo
   const [itemModal, setItemModal] = useState<{ isOpen: boolean; rowIdx: number | null; initialData?: any }>({ isOpen: false, rowIdx: null });
   const [showPaymentModal, setShowPaymentModal] = useState(false);
   const [showPrintModal, setShowPrintModal] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
   const shouldPrintRef = useRef(false);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (vendorModal.isOpen || itemModal.isOpen) return;
+      if (vendorModal.isOpen || itemModal.isOpen || showShareModal) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         undo();
@@ -1026,6 +1030,16 @@ const BillForm: React.FC<BillFormProps> = ({ initialData, onSubmit, onCancel, fo
           </button>
           <button 
             type="button" 
+            onClick={() => setShowShareModal(true)} 
+            disabled={loading || !formData.vendor_name?.trim()} 
+            className="h-10 px-4 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 text-sm font-medium transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            title="Share purchase bill on WhatsApp"
+          >
+            <Share2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            <span>Share</span>
+          </button>
+          <button 
+            type="button" 
             onClick={() => setShowPrintModal(true)} 
             disabled={loading} 
             className="h-10 px-5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 text-sm font-medium transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
@@ -1077,6 +1091,53 @@ const BillForm: React.FC<BillFormProps> = ({ initialData, onSubmit, onCancel, fo
             payment_details: formData.payment_details
           }
         }} 
+      />
+
+      <ShareModal
+        isOpen={showShareModal}
+        onClose={() => setShowShareModal(false)}
+        payload={(() => {
+          if (!showShareModal) return null;
+          const matchedParty = vendors.find(
+            (v) => (v.name || '').trim().toUpperCase() === (formData.vendor_name || '').trim().toUpperCase()
+          );
+          return {
+            title: `Share Purchase Bill #${formData.bill_number || 'DRAFT'}`,
+            documentType: 'Purchase Bill',
+            partyName: formData.vendor_name || '',
+            partyPhone: matchedParty?.phone || '',
+            partyId: matchedParty?.id || formData.party_id || formData.vendor_id || null,
+            defaultMessage: buildDocumentShareMessage({
+              documentLabel: 'Purchase Bill',
+              docNumber: formData.bill_number || 'DRAFT',
+              date: formData.date,
+              partyName: formData.vendor_name,
+              taxableAmount: Number(formData.total_without_gst || 0),
+              gstAmount: Number(formData.total_gst || 0),
+              grandTotal: Number(formData.grand_total || 0),
+              status: formData.status,
+              companyName: effectiveCompany.name
+            }),
+            generatePdfFile: () =>
+              generateInvoicePdfFile({
+                invoice: {
+                  ...formData,
+                  invoice_number: formData.bill_number || 'DRAFT',
+                  items: formData.items,
+                  items_raw: {
+                    line_items: formData.items,
+                    duties_and_taxes: formData.duties_and_taxes,
+                    payment_details: formData.payment_details
+                  }
+                },
+                companyId: cid,
+                companyInfo: effectiveCompany,
+                customer: matchedParty || undefined,
+                parties: vendors,
+                docTitleOverride: 'Purchase Bill'
+              })
+          };
+        })()}
       />
     </div>
   );

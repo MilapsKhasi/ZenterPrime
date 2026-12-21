@@ -1,4 +1,5 @@
 import React from 'react';
+import { parseInvoiceItems } from '../utils/helpers';
 import {
   type InvoiceThemeConfig,
   getFontById,
@@ -182,6 +183,201 @@ export function buildSampleGstInvoiceData(company?: any): GstInvoiceDocumentData
     taxableVal: 69900,
     gstVal: 12258,
     grandTotalVal: 83008,
+    bankName,
+    bankHolder,
+    bankAccount,
+    bankIfsc
+  };
+}
+
+export function formatInvoiceShortDate(dStr: string): string {
+  if (!dStr) return '';
+  const d = new Date(dStr);
+  if (isNaN(d.getTime())) return dStr;
+  const day = String(d.getDate()).padStart(2, '0');
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  const year = String(d.getFullYear()).slice(-2);
+  return `${day}/${month}/${year}`;
+}
+
+export function buildGstInvoiceDocumentData(params: {
+  invoice: any;
+  company?: any;
+  partnerInfo?: any;
+  customer?: any;
+}): GstInvoiceDocumentData {
+  const { invoice, company = {}, partnerInfo = null, customer = null } = params;
+
+  const itemsRaw = invoice?.items_raw || invoice?.items || {};
+  let lineItems: any[] = [];
+  if (Array.isArray(invoice?.items)) {
+    lineItems = invoice.items;
+  } else {
+    lineItems = parseInvoiceItems(itemsRaw);
+  }
+
+  let dutiesAndTaxes: any[] = [];
+  if (Array.isArray(invoice?.duties_and_taxes)) {
+    dutiesAndTaxes = invoice.duties_and_taxes;
+  } else if (Array.isArray(itemsRaw?.duties_and_taxes)) {
+    dutiesAndTaxes = itemsRaw.duties_and_taxes;
+  } else if (Array.isArray(invoice?.items?.duties_and_taxes)) {
+    dutiesAndTaxes = invoice.items.duties_and_taxes;
+  }
+
+  const payment = itemsRaw?.payment_details || invoice?.payment_details || {};
+
+  const isConnectedToRd = Boolean(partnerInfo && partnerInfo.gstin && partnerInfo.gstin.trim().length > 0);
+  const companyName = isConnectedToRd ? partnerInfo.name : (company?.name || 'ZENTERPRIME');
+  const companyAddress = isConnectedToRd ? (partnerInfo.address || company?.address || '') : (company?.address || '');
+  const companyPhone = company?.phone || partnerInfo?.phone || '';
+  const companyGstin = isConnectedToRd ? partnerInfo.gstin : (company?.gstin || '');
+  const hasGstin = Boolean(companyGstin && companyGstin.trim().length > 0 && companyGstin.toUpperCase() !== 'URD');
+
+  const customerName = invoice?.customer_name || invoice?.vendor_name || customer?.name || 'Customer';
+  const customerAddress = customer?.address || '';
+  const customerPhone = customer?.phone || '';
+  const customerGstin = customer?.gstin || '';
+  const customerState = customer?.state || '';
+  const customerCountry = customer?.country || 'India';
+  const customerStateCountry = [customerState, customerCountry].filter(Boolean).join(', ') || 'India';
+
+  const shipToName = customerName;
+  const shipToAddress = customer?.shipping_address || customerAddress;
+
+  const invoiceNo = invoice?.invoice_number || invoice?.bill_number || '';
+  const invoiceDate = invoice?.date ? formatInvoiceShortDate(invoice.date) : '';
+  const poNumber = payment?.po_number || invoice?.po_number || itemsRaw?.po_number || '';
+  const docTitle = itemsRaw?.is_delivery_challan || invoice?.is_delivery_challan
+    ? 'Delivery Challan'
+    : (hasGstin ? 'Tax Invoice' : 'Bill of Supply');
+
+  const gstType = itemsRaw?.gst_type || invoice?.gst_type || 'Intra-State';
+  const isInterState = gstType === 'Inter-State' || gstType === 'IGST';
+
+  let totalQty = 0;
+  let totalAmount = 0;
+  let totalCgst = 0;
+  let totalSgst = 0;
+  let totalIgst = 0;
+  let totalSubtotal = 0;
+
+  const calculatedItems: GstInvoiceLineItem[] = lineItems.map((item: any) => {
+    const qty = parseFloat(item.qty !== undefined ? item.qty : (item.quantity !== undefined ? item.quantity : 0)) || 0;
+    const rate = parseFloat(item.rate !== undefined ? item.rate : 0) || 0;
+    const taxRate = hasGstin
+      ? (parseFloat(item.tax !== undefined ? item.tax : (item.tax_rate !== undefined ? item.tax_rate : (item.gst || 0))) || 0)
+      : 0;
+    const amount = parseFloat(item.amount !== undefined ? item.amount : (item.taxableAmount !== undefined ? item.taxableAmount : 0)) || (qty * rate);
+
+    let cgst = 0;
+    let sgst = 0;
+    let igst = 0;
+
+    if (item.cgst !== undefined) {
+      cgst = parseFloat(item.cgst) || 0;
+    }
+    if (item.sgst !== undefined) {
+      sgst = parseFloat(item.sgst) || 0;
+    }
+    if (item.igst !== undefined) {
+      igst = parseFloat(item.igst) || 0;
+    }
+
+    if (hasGstin && item.cgst === undefined && item.sgst === undefined && item.igst === undefined) {
+      if (isInterState) {
+        igst = amount * (taxRate / 100);
+      } else {
+        cgst = amount * (taxRate / 2 / 100);
+        sgst = amount * (taxRate / 2 / 100);
+      }
+    }
+
+    const subtotal = item.total !== undefined
+      ? parseFloat(item.total)
+      : (item.itemTotal !== undefined
+        ? parseFloat(item.itemTotal)
+        : (amount + (isInterState ? igst : (cgst + sgst))));
+
+    totalQty += qty;
+    totalAmount += amount;
+    totalCgst += cgst;
+    totalSgst += sgst;
+    totalIgst += igst;
+    totalSubtotal += subtotal;
+
+    return {
+      name: item.particulars || item.itemName || item.name || '',
+      hsn: item.hsn || item.hsnCode || '',
+      qty,
+      rate,
+      amount,
+      taxRate,
+      cgst,
+      sgst,
+      igst,
+      subtotal
+    };
+  });
+
+  const appliedCharges: GstInvoiceCharge[] = dutiesAndTaxes
+    .filter((d: any) => {
+      const amt = parseFloat(d.amount) || 0;
+      return amt !== 0 && !['CGST', 'SGST', 'IGST'].includes((d.name || '').toUpperCase());
+    })
+    .map((d: any) => ({
+      name: d.name || 'Charge',
+      amount: parseFloat(d.amount) || 0,
+      type: d.type
+    }));
+
+  const sumAdditionalCharges = appliedCharges.reduce((acc: number, d) => {
+    const amt = parseFloat(String(d.amount)) || 0;
+    return acc + (d.type === 'Deduction' ? -Math.abs(amt) : amt);
+  }, 0);
+
+  const taxableVal = invoice?.total_without_gst !== undefined ? parseFloat(invoice.total_without_gst) : totalAmount;
+  const gstVal = hasGstin
+    ? (invoice?.total_gst !== undefined ? parseFloat(invoice.total_gst) : (isInterState ? totalIgst : (totalCgst + totalSgst)))
+    : 0;
+  const grandTotalVal = invoice?.grand_total !== undefined && hasGstin
+    ? parseFloat(invoice.grand_total)
+    : (taxableVal + gstVal + sumAdditionalCharges);
+
+  const bankName = payment?.bank_name || company?.bank_name || company?.raw_data?.bank_name || '';
+  const bankHolder = payment?.account_holder || company?.account_holder || company?.account_name || company?.raw_data?.account_holder || '';
+  const bankAccount = payment?.account_number || company?.account_number || company?.raw_data?.account_number || '';
+  const bankIfsc = payment?.ifsc || company?.ifsc_code || company?.ifsc || company?.raw_data?.ifsc || '';
+
+  return {
+    docTitle,
+    companyName,
+    companyAddress,
+    companyPhone,
+    companyGstin,
+    hasGstin,
+    customerName,
+    customerAddress,
+    customerPhone,
+    customerGstin,
+    customerStateCountry,
+    shipToName,
+    shipToAddress,
+    invoiceNo,
+    invoiceDate,
+    poNumber,
+    isInterState,
+    items: calculatedItems,
+    totalQty,
+    totalAmount,
+    totalCgst,
+    totalSgst,
+    totalIgst,
+    totalSubtotal,
+    appliedCharges,
+    taxableVal,
+    gstVal,
+    grandTotalVal,
     bankName,
     bankHolder,
     bankAccount,

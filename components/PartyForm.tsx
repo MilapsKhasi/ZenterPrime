@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { X, Loader2, FileText } from 'lucide-react';
+import { X, Loader2, FileText, Phone } from 'lucide-react';
 import { getActiveCompanyId, safeSupabaseSave, toStorageValue, toDisplayValue, validateGstin } from '../utils/helpers';
 import { getAuthUser } from '../lib/supabase';
 import { recordActivity } from '../utils/activityTracker';
@@ -266,14 +266,19 @@ const PartyForm: React.FC<PartyFormProps> = ({ initialData, prefilledName, defau
             />
           </div>
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">Contact Number</label>
-            <input 
-              type="text" 
-              value={toDisplayValue(formData.phone)} 
-              onChange={e => handleChange('phone', e.target.value)} 
-              className="w-full h-10 px-3 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white outline-none text-xs focus:border-primary" 
-              placeholder="e.g. 9876543210" 
-            />
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Phone Number <span className="text-[10px] font-normal text-slate-400 dark:text-slate-500">(for WhatsApp share)</span>
+            </label>
+            <div className="relative">
+              <Phone className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input 
+                type="tel" 
+                value={toDisplayValue(formData.phone)} 
+                onChange={e => handleChange('phone', e.target.value)} 
+                className="w-full h-10 pl-9 pr-3 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white outline-none text-xs font-mono focus:border-primary" 
+                placeholder="e.g. 9876543210 or +91 9876543210" 
+              />
+            </div>
           </div>
         </div>
 

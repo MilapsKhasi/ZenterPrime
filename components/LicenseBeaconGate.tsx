@@ -13,9 +13,89 @@ interface LicenseBeaconGateProps {
  * on another computer, prompts the authenticated customer to transfer the seat cleanly to this PC.
  */
 export const LicenseBeaconGate: React.FC<LicenseBeaconGateProps> = ({ children }) => {
-  const { beacon, plan, accountEmail, devMode, transferLicenseToThisDevice, refreshLicense } = useLicense();
+  const {
+    beacon,
+    plan,
+    accountEmail,
+    devMode,
+    snapshot,
+    isLicenseResolved,
+    licenseError,
+    transferLicenseToThisDevice,
+    refreshLicense
+  } = useLicense();
   const [transferring, setTransferring] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Fail closed while waiting for initial server license / offline cryptographic token verification
+  if (!isLicenseResolved) {
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
+        <div className="flex flex-col items-center gap-3 text-slate-600 dark:text-slate-300">
+          <Loader2 className="w-6 h-6 animate-spin text-primary" />
+          <p className="text-xs font-medium">Verifying account license...</p>
+        </div>
+      </div>
+    );
+  }
+
+  // Fail closed if backend verification failed AND no cryptographically valid offline entitlement exists
+  if (!devMode && !snapshot) {
+    const handleRetry = async () => {
+      setRetrying(true);
+      try {
+        await refreshLicense();
+      } finally {
+        setRetrying(false);
+      }
+    };
+
+    return (
+      <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-md shadow-sm overflow-hidden">
+          <div className="px-6 py-5 bg-rose-50/70 dark:bg-rose-950/30 border-b border-rose-200 dark:border-rose-900/60 flex items-start gap-3.5">
+            <div className="w-10 h-10 rounded-md bg-rose-100 dark:bg-rose-900/60 border border-rose-200 dark:border-rose-800 flex items-center justify-center text-rose-700 dark:text-rose-300 shrink-0">
+              <ShieldAlert className="w-5 h-5" />
+            </div>
+            <div>
+              <p className="text-[11px] font-bold uppercase tracking-wider text-rose-700 dark:text-rose-300">
+                License Verification Required
+              </p>
+              <h1 className="text-base font-bold text-slate-900 dark:text-white mt-0.5">
+                Unable to Verify License Authorization
+              </h1>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">
+                {licenseError ||
+                  'ZenterPrime could not verify your account license with the server and no valid signed offline entitlement was found.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="p-6 flex flex-col sm:flex-row gap-2.5">
+            <button
+              type="button"
+              disabled={retrying}
+              onClick={handleRetry}
+              className="flex-1 py-2.5 px-4 bg-primary hover:bg-primary-dark disabled:opacity-50 text-white text-xs font-semibold rounded transition-colors flex items-center justify-center gap-2"
+            >
+              {retrying && <Loader2 className="w-4 h-4 animate-spin" />}
+              <span>{retrying ? 'Verifying...' : 'Retry Verification'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={retrying}
+              onClick={() => void performAppSignOut()}
+              className="py-2.5 px-4 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-xs font-semibold rounded transition-colors flex items-center justify-center gap-1.5"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Sign Out</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   const blocked = !devMode && (beacon.status === 'transfer_required' || beacon.status === 'revoked');
   if (!blocked) {

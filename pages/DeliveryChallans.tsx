@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
-import { Search, Plus, Printer, Edit, XCircle, Truck, Loader2, Lock } from 'lucide-react';
+import { Search, Plus, Printer, Edit, XCircle, Truck, Loader2, Lock, Share2 } from 'lucide-react';
 import { formatDate, formatCurrency, getActiveCompanyId, normalizeBill, isRejectedRecord, sortTransactionsNewestFirst } from '../utils/helpers';
 import { rejectDeliveryChallan, restoreRejectedDeliveryChallan, moveRejectedToRecycleBin } from '../utils/rejectionHelper';
 import Modal from '../components/Modal';
@@ -12,10 +12,14 @@ import PageHeader from '../components/PageHeader';
 import SectionIcon from '../components/SectionIcon';
 import { supabase } from '../lib/supabase';
 import { InvoicePrintModal } from '../components/InvoicePrintModal';
+import ShareModal, { type ShareModalPayload } from '../components/ShareModal';
+import { buildDocumentShareMessage } from '../utils/whatsappShare';
+import { generateInvoicePdfFile } from '../utils/sharePdfGenerator';
 import { ActionMenu } from '../components/ActionMenu';
 import { RejectedEntryDetailsModal, RejectedEntryHistoryModal, buildRejectedActionMenuItems } from '../components/RejectedEntryModals';
 import { useLicense } from '../context/LicenseContext';
 import { useSecurityDemo } from '../context/SecurityDemoContext';
+import { useCompany } from '../context/CompanyContext';
 import { useRowAnimations } from '../hooks/useRowAnimations';
 import { TableAnimationOverlay } from '../components/TableAnimationOverlay';
 
@@ -23,11 +27,13 @@ export const DeliveryChallans = () => {
   const location = useLocation();
   const { isReadOnly } = useLicense();
   const { verifyAction } = useSecurityDemo();
+  const { activeCompany } = useCompany();
   const [challans, setChallans] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingChallan, setEditingChallan] = useState<any | null>(null);
   const [printModalChallan, setPrintModalChallan] = useState<any | null>(null);
+  const [sharePayload, setSharePayload] = useState<ShareModalPayload | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [dateRange, setDateRange] = useState<{ startDate: string | null; endDate: string | null }>({
     startDate: null,
@@ -501,6 +507,37 @@ export const DeliveryChallans = () => {
                                     }
                                   },
                                   {
+                                    label: 'Share',
+                                    icon: Share2,
+                                    onClick: () => {
+                                      const partyName = c.customer_name || c.vendor_name || '';
+                                      const docNo = c.challan_number || c.invoice_number || c.bill_number || '';
+                                      setSharePayload({
+                                        title: `Share Delivery Challan #${docNo}`,
+                                        documentType: 'Delivery Challan',
+                                        partyName,
+                                        partyPhone: c.party_phone || '',
+                                        partyId: c.party_id ?? null,
+                                        defaultMessage: buildDocumentShareMessage({
+                                          documentLabel: 'Delivery Challan',
+                                          docNumber: docNo,
+                                          date: c.date,
+                                          partyName,
+                                          grandTotal: Number(c.grand_total || c.total_goods_value || 0),
+                                          status: c.status || 'Dispatched',
+                                          companyName: activeCompany?.name
+                                        }),
+                                        generatePdfFile: () =>
+                                          generateInvoicePdfFile({
+                                            invoice: c,
+                                            companyId: activeCompany?.id || getActiveCompanyId(),
+                                            companyInfo: activeCompany,
+                                            docTitleOverride: 'Delivery Challan'
+                                          })
+                                      });
+                                    }
+                                  },
+                                  {
                                     label: 'Edit Challan',
                                     icon: Edit,
                                     disabled: isReadOnly,
@@ -542,6 +579,12 @@ export const DeliveryChallans = () => {
         isOpen={!!printModalChallan}
         onClose={() => setPrintModalChallan(null)}
         invoice={printModalChallan}
+      />
+
+      <ShareModal
+        isOpen={!!sharePayload}
+        onClose={() => setSharePayload(null)}
+        payload={sharePayload}
       />
     </div>
   );

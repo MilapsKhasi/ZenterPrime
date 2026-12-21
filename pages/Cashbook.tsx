@@ -105,10 +105,11 @@ const Cashbook = () => {
     verifyAction('Export Data', async () => {
       setExporting(true);
       try {
-        const headers = ['Sr', 'Stmt Date', 'Income', 'Expense', 'Balance'];
+        const headers = ['Sr', 'Stmt Date', 'Party', 'Income', 'Expense', 'Balance'];
         const rows = entries.map((e, i) => [
           i + 1,
           formatDate(e.date),
+          e.raw_data?.partyName || '',
           (Number(e.income_total) || 0).toFixed(2),
           (Number(e.expense_total) || 0).toFixed(2),
           (Number(e.balance) || 0).toFixed(2)
@@ -207,7 +208,13 @@ const Cashbook = () => {
     );
   }
 
-  const filteredEntries = entries.filter(e => String(e.date).includes(searchQuery));
+  const filteredEntries = entries.filter(e => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return true;
+    const dateStr = `${String(e.date || '')} ${formatDate(e.date)}`.toLowerCase();
+    const partyStr = String(e.raw_data?.partyName || '').toLowerCase();
+    return dateStr.includes(q) || partyStr.includes(q);
+  });
 
   return (
     <div className="space-y-6">
@@ -271,14 +278,16 @@ const Cashbook = () => {
         <>
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                 {[ 
-                { label: 'Cumulative Inward', value: stats.income, color: 'text-emerald-600 dark:text-emerald-400' }, 
-                { label: 'Cumulative Outward', value: stats.expense, color: 'text-rose-600 dark:text-rose-400' }, 
-                { label: 'Net Cash In Hand', value: stats.balance, color: 'text-slate-900 dark:text-white' } 
+                { label: 'Cumulative Inward', value: stats.income, color: 'text-emerald-600 dark:text-emerald-400', isBalance: false }, 
+                { label: 'Cumulative Outward', value: stats.expense, color: 'text-rose-600 dark:text-rose-400', isBalance: false }, 
+                { label: 'Net Closing Balance', value: stats.balance, color: stats.balance < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-white', isBalance: true } 
                 ].map((stat, i) => (
                 <div key={i} className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg p-5 flex flex-col hover:border-slate-300 dark:hover:border-slate-600 transition-colors shadow-sm">
                     <span className="text-[10px] text-slate-400 dark:text-slate-500 font-bold uppercase tracking-widest mb-1 block">{stat.label}</span>
                     <span className={`text-[22px] font-bold font-mono ${stat.color}`}>
-                        {formatCurrency(stat.value)}
+                        {stat.isBalance && stat.value < 0
+                          ? `- Net Payable ${formatCurrency(Math.abs(stat.value))}`
+                          : formatCurrency(stat.value)}
                     </span>
                 </div>
                 ))}
@@ -291,7 +300,7 @@ const Cashbook = () => {
                     type="text" 
                     value={searchQuery} 
                     onChange={(e) => setSearchQuery(e.target.value)} 
-                    placeholder="Search by date..." 
+                    placeholder="Search by date or party..." 
                     className="w-full pl-10 pr-4 py-2.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-md text-xs outline-none focus:border-slate-300 dark:focus:border-slate-600 shadow-sm text-slate-900 dark:text-slate-100" 
                 />
                 </div>
@@ -302,6 +311,7 @@ const Cashbook = () => {
                     <tr className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
                         <th className="w-16 py-3.5 px-6 text-center border-r border-slate-200 dark:border-slate-700 bg-amber-100/70 dark:bg-amber-950/40 text-amber-900 dark:text-amber-300">Sr</th>
                         <th className="py-3.5 px-6">Statement Date</th>
+                        <th className="py-3.5 px-6">Party</th>
                         <th className="text-right py-3.5 px-6">Income</th>
                         <th className="text-right py-3.5 px-6">Expense</th>
                         <th className="text-right py-3.5 px-6">Balance</th>
@@ -310,7 +320,7 @@ const Cashbook = () => {
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-sm text-slate-700 dark:text-slate-300">
                     {loading ? (
-                        <tr><td colSpan={6} className="text-center py-20 text-slate-400 dark:text-slate-500 text-xs uppercase font-bold">Loading...</td></tr>
+                        <tr><td colSpan={7} className="text-center py-20 text-slate-400 dark:text-slate-500 text-xs uppercase font-bold">Loading...</td></tr>
                     ) : filteredEntries.map((e, i) => (
                         <tr key={e.id} className="border-b border-slate-100 dark:border-slate-800/80 hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
                         <td className="py-4 px-6 text-center font-mono text-slate-400 dark:text-slate-500 text-xs border-r border-slate-100 dark:border-slate-800">{i + 1}</td>
@@ -320,14 +330,25 @@ const Cashbook = () => {
                             {formatDate(e.date)}
                             </div>
                         </td>
+                        <td className="py-4 px-6">
+                            {e.raw_data?.partyName ? (
+                              <span className="font-semibold text-xs uppercase text-slate-800 dark:text-slate-200">
+                                {e.raw_data.partyName}
+                              </span>
+                            ) : (
+                              <span className="text-xs text-slate-400 dark:text-slate-600">—</span>
+                            )}
+                        </td>
                         <td className="text-right py-4 px-6 font-mono text-emerald-600 dark:text-emerald-400 font-bold text-base tabular-nums">
                             {formatCurrency(e.income_total, false)}
                         </td>
                         <td className="text-right py-4 px-6 font-mono text-rose-600 dark:text-rose-400 font-bold text-base tabular-nums">
                             {formatCurrency(e.expense_total, false)}
                         </td>
-                        <td className="text-right py-4 px-6 font-bold text-slate-900 dark:text-white font-mono text-base tabular-nums">
-                            {formatCurrency(e.balance, false)}
+                        <td className={`text-right py-4 px-6 font-bold font-mono text-base tabular-nums ${Number(e.balance) < 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-900 dark:text-white'}`}>
+                            {Number(e.balance) < 0
+                              ? `- Net Payable ${formatCurrency(Math.abs(Number(e.balance)), false)}`
+                              : formatCurrency(e.balance, false)}
                         </td>
                         <td className="text-center py-4 px-6" onClick={(e) => e.stopPropagation()}>
                           <ActionMenu

@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-electron/
+
+# Environment files (keep template .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Runtime security & device credential stores (generated at runtime only)
+data/security_store.json
+data/*.tmp.*
+**/security_store.json
+
+# Logs and OS artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

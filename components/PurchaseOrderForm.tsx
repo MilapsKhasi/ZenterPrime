@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Trash2, Loader2, UserRoundPen, Undo2, Redo2, FileText } from 'lucide-react';
+import { Trash2, Loader2, UserRoundPen, Undo2, Redo2, FileText, Share2 } from 'lucide-react';
 import {
   getActiveCompanyId,
   formatDate,
@@ -14,6 +14,9 @@ import Modal from './Modal';
 import PartyForm from './PartyForm';
 import StockForm from './StockForm';
 import ItemSelectDropdown from './ItemSelectDropdown';
+import ShareModal from './ShareModal';
+import { buildDocumentShareMessage } from '../utils/whatsappShare';
+import { generateInvoicePdfFile } from '../utils/sharePdfGenerator';
 import { recordActivity } from '../utils/activityTracker';
 import { getDraft, saveDraft, clearDraft } from '../utils/draftManager';
 import { saveStockItemRecord } from '../utils/itemAlias';
@@ -200,6 +203,7 @@ const PurchaseOrderForm: React.FC<PurchaseOrderFormProps> = ({ initialData, onSu
     isOpen: false,
     rowIdx: null
   });
+  const [showShareModal, setShowShareModal] = useState(false);
 
   const formRef = useRef<HTMLFormElement>(null);
   const draftKey = `purchase_order_${cid}_${initialData?.id || 'new'}`;
@@ -959,6 +963,17 @@ const PurchaseOrderForm: React.FC<PurchaseOrderFormProps> = ({ initialData, onSu
           </button>
 
           <button
+            type="button"
+            onClick={() => setShowShareModal(true)}
+            disabled={loading || !formData.supplier_name?.trim()}
+            className="h-10 px-4 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 text-sm font-medium transition-colors flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+            title="Share purchase order on WhatsApp"
+          >
+            <Share2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            <span>Share</span>
+          </button>
+
+          <button
             type="submit"
             onClick={() => setIsSaveAndNew(false)}
             disabled={loading}
@@ -979,6 +994,55 @@ const PurchaseOrderForm: React.FC<PurchaseOrderFormProps> = ({ initialData, onSu
           </button>
         </div>
       </form>
+
+      <ShareModal
+        isOpen={showShareModal}
+        onClose={() => setShowShareModal(false)}
+        payload={(() => {
+          if (!showShareModal) return null;
+          const matchedParty = parties.find(
+            (p) => (p.name || '').trim().toUpperCase() === (formData.supplier_name || '').trim().toUpperCase()
+          );
+          return {
+            title: `Share Purchase Order ${formData.order_number || ''}`,
+            documentType: 'Purchase Order',
+            partyName: formData.supplier_name || '',
+            partyPhone: matchedParty?.phone || '',
+            partyId: matchedParty?.id || formData.party_id || null,
+            defaultMessage: buildDocumentShareMessage({
+              documentLabel: 'Purchase Order',
+              docNumber: formData.order_number || '',
+              date: formData.date,
+              partyName: formData.supplier_name,
+              grandTotal: Number(formData.total_order_value || 0),
+              companyName: activeCompany?.name
+            }),
+            generatePdfFile: () =>
+              generateInvoicePdfFile({
+                invoice: {
+                  date: formData.date,
+                  bill_number: formData.order_number || 'PO-DRAFT',
+                  invoice_number: formData.order_number || 'PO-DRAFT',
+                  vendor_name: formData.supplier_name,
+                  customer_name: formData.supplier_name,
+                  total_without_gst: Number(formData.subtotal || 0),
+                  total_gst: 0,
+                  grand_total: Number(formData.total_order_value || 0),
+                  items: formData.items,
+                  items_raw: {
+                    line_items: formData.items
+                  },
+                  description: formData.remarks || ''
+                },
+                companyId: cid,
+                companyInfo: activeCompany,
+                customer: matchedParty || undefined,
+                parties,
+                docTitleOverride: 'Purchase Order'
+              })
+          };
+        })()}
+      />
     </div>
   );
 };

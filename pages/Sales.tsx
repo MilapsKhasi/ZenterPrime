@@ -1,7 +1,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import { useLocation } from 'react-router-dom';
-import { Search, Loader2, Edit, XCircle, Plus, Printer, FileText, Lock, ArrowDownCircle, Palette } from 'lucide-react';
+import { Search, Loader2, Edit, XCircle, Plus, Printer, FileText, Lock, ArrowDownCircle, Palette, Share2 } from 'lucide-react';
 import { formatDate, formatCurrency, getActiveCompanyId, normalizeBill, syncInvoiceItemsToItemsTable, isRejectedRecord, getLinkedPaymentStatus, sortTransactionsNewestFirst } from '../utils/helpers';
 import { rejectSalesInvoice, restoreRejectedSalesInvoice, moveRejectedToRecycleBin } from '../utils/rejectionHelper';
 import Modal from '../components/Modal';
@@ -14,11 +14,15 @@ import SectionIcon from '../components/SectionIcon';
 import { supabase } from '../lib/supabase';
 import { InvoicePrintModal } from '../components/InvoicePrintModal';
 import { InvoiceThemeCustomizerModal } from '../components/InvoiceThemeCustomizerModal';
+import ShareModal, { type ShareModalPayload } from '../components/ShareModal';
+import { buildDocumentShareMessage } from '../utils/whatsappShare';
+import { generateInvoicePdfFile } from '../utils/sharePdfGenerator';
 import { PaymentVoucherModal } from '../components/PaymentVoucherModal';
 import { ActionMenu } from '../components/ActionMenu';
 import { RejectedEntryDetailsModal, RejectedEntryHistoryModal, buildRejectedActionMenuItems } from '../components/RejectedEntryModals';
 import { useLicense } from '../context/LicenseContext';
 import { useSecurityDemo } from '../context/SecurityDemoContext';
+import { useCompany } from '../context/CompanyContext';
 import { useRowAnimations } from '../hooks/useRowAnimations';
 import { TableAnimationOverlay } from '../components/TableAnimationOverlay';
 
@@ -26,12 +30,14 @@ const Sales = () => {
   const location = useLocation();
   const { isReadOnly } = useLicense();
   const { verifyAction } = useSecurityDemo();
+  const { activeCompany } = useCompany();
   const [invoices, setInvoices] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingInvoice, setEditingInvoice] = useState<any | null>(null);
   const [printModalInvoice, setPrintModalInvoice] = useState<any | null>(null);
   const [isThemeModalOpen, setIsThemeModalOpen] = useState(false);
+  const [sharePayload, setSharePayload] = useState<ShareModalPayload | null>(null);
   const [settlePayment, setSettlePayment] = useState<{
     isOpen: boolean;
     partyName: string;
@@ -632,6 +638,38 @@ const Sales = () => {
                                     }
                                   },
                                   {
+                                    label: 'Share',
+                                    icon: Share2,
+                                    onClick: () => {
+                                      const partyName = inv.vendor_name || inv.customer_name || '';
+                                      setSharePayload({
+                                        title: `Share Sales Invoice #${inv.invoice_number || ''}`,
+                                        documentType: 'Sales Invoice',
+                                        partyName,
+                                        partyPhone: inv.party_phone || '',
+                                        partyId: inv.party_id ?? null,
+                                        defaultMessage: buildDocumentShareMessage({
+                                          documentLabel: 'Sales Invoice',
+                                          docNumber: inv.invoice_number || '',
+                                          date: inv.date,
+                                          partyName,
+                                          taxableAmount: Number(inv.total_without_gst || 0),
+                                          gstAmount: Number(inv.total_gst || 0),
+                                          grandTotal: Number(inv.grand_total || 0),
+                                          status: inv.status,
+                                          outstanding: Number(inv.outstanding ?? 0),
+                                          companyName: activeCompany?.name
+                                        }),
+                                        generatePdfFile: () =>
+                                          generateInvoicePdfFile({
+                                            invoice: inv,
+                                            companyId: activeCompany?.id || getActiveCompanyId(),
+                                            companyInfo: activeCompany
+                                          })
+                                      });
+                                    }
+                                  },
+                                  {
                                     label: 'Reject Invoice',
                                     icon: XCircle,
                                     variant: 'danger',
@@ -663,6 +701,12 @@ const Sales = () => {
         isOpen={!!printModalInvoice} 
         onClose={() => setPrintModalInvoice(null)} 
         invoice={printModalInvoice} 
+      />
+
+      <ShareModal
+        isOpen={!!sharePayload}
+        onClose={() => setSharePayload(null)}
+        payload={sharePayload}
       />
 
       <InvoiceThemeCustomizerModal

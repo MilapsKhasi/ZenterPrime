@@ -1,10 +1,31 @@
-const { app, BrowserWindow, shell, ipcMain, Menu, net, session } = require('electron');
+const { app, BrowserWindow, shell, ipcMain, Menu, net, session, protocol } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const url = require('url');
 const { registerDeviceSecurityHandlers } = require('./deviceSecurity.cjs');
 const { registerLicenseHandlers } = require('./licenseService.cjs');
 const { registerUpdaterHandlers } = require('./updaterService.cjs');
+
+const APP_PROTOCOL_SCHEME = 'app';
+const APP_PROTOCOL_HOST = 'zenterprime';
+const DIST_ROOT_DIR = path.resolve(__dirname, '../dist');
+
+// Register a privileged secure custom scheme before app.whenReady() so local
+// ES modules, fonts, IndexedDB, and Web Crypto work cleanly with webSecurity: true.
+if (protocol && typeof protocol.registerSchemesAsPrivileged === 'function') {
+  protocol.registerSchemesAsPrivileged([
+    {
+      scheme: APP_PROTOCOL_SCHEME,
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        corsEnabled: true,
+        stream: true,
+      },
+    },
+  ]);
+}
 
 // Optional squirrel handling for windows installers
 try {
@@ -95,8 +116,8 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
       contextIsolation: true,
-      sandbox: false,
-      webSecurity: false, // Allows local file:// resources to load seamlessly
+      sandbox: true,
+      webSecurity: true,
     },
     show: false,
   });
@@ -123,30 +144,26 @@ function createWindow() {
     emitMaximizedState();
   });
 
-  // Route external links to the default system web browser
+  // Route external links to the default system web browser and block untrusted popup schemes
   mainWindow.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
     if (targetUrl.startsWith('http:') || targetUrl.startsWith('https:')) {
       shell.openExternal(targetUrl);
       return { action: 'deny' };
     }
-    return { action: 'allow' };
+    if (targetUrl === 'about:blank') {
+      return { action: 'allow' };
+    }
+    return { action: 'deny' };
   });
 
-  // Load dev server or built production assets
+  // Load dev server or built production assets over secure app:// protocol
   const isDev = process.env.NODE_ENV === 'development' || process.argv.includes('--dev');
   const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:3000';
 
   if (isDev) {
     mainWindow.loadURL(devUrl);
   } else {
-    const indexPath = path.join(__dirname, '../dist/index.html');
-    mainWindow.loadFile(indexPath).catch(() => {
-      mainWindow.loadURL(url.format({
-        pathname: indexPath,
-        protocol: 'file:',
-        slashes: true,
-      }));
-    });
+    mainWindow.loadURL(`${APP_PROTOCOL_SCHEME}://${APP_PROTOCOL_HOST}/index.html`);
   }
 
   mainWindow.on('closed', () => {
@@ -167,18 +184,59 @@ if (!hasLock) {
   });
 
   app.whenReady().then(() => {
-    // Allow persistent IndexedDB storage so Chromium never evicts offline accounting data
+    // Serve built production frontend assets strictly from DIST_ROOT_DIR with path-traversal confinement
+    if (protocol && typeof protocol.handle === 'function') {
+      protocol.handle(APP_PROTOCOL_SCHEME, (request) => {
+        try {
+          const parsedUrl = new URL(request.url);
+          if (parsedUrl.hostname !== APP_PROTOCOL_HOST) {
+            return new Response('Forbidden', { status: 403 });
+          }
+
+          let decodedPathname = '/';
+          try {
+            decodedPathname = decodeURIComponent(parsedUrl.pathname || '/');
+          } catch {
+            return new Response('Bad Request', { status: 400 });
+          }
+
+          const relativePath = decodedPathname.replace(/^\/+/, '') || 'index.html';
+          const candidatePath = path.resolve(DIST_ROOT_DIR, relativePath);
+
+          // Strict path confinement check: never serve files outside DIST_ROOT_DIR
+          if (
+            candidatePath !== DIST_ROOT_DIR &&
+            !candidatePath.startsWith(DIST_ROOT_DIR + path.sep)
+          ) {
+            return new Response('Forbidden', { status: 403 });
+          }
+
+          if (fs.existsSync(candidatePath) && fs.statSync(candidatePath).isFile()) {
+            return net.fetch(url.pathToFileURL(candidatePath).toString());
+          }
+
+          // SPA route fallback for extensionless paths
+          if (!path.extname(relativePath)) {
+            const indexPath = path.resolve(DIST_ROOT_DIR, 'index.html');
+            if (fs.existsSync(indexPath)) {
+              return net.fetch(url.pathToFileURL(indexPath).toString());
+            }
+          }
+
+          return new Response('Not Found', { status: 404 });
+        } catch {
+          return new Response('Internal Server Error', { status: 500 });
+        }
+      });
+    }
+
+    // Allow only persistent-storage permission so Chromium preserves offline IndexedDB data
     if (session && session.defaultSession) {
       session.defaultSession.setPermissionCheckHandler((_webContents, permission) => {
-        if (permission === 'persistent-storage') return true;
-        return true;
+        return permission === 'persistent-storage';
       });
       session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-        if (permission === 'persistent-storage') {
-          callback(true);
-          return;
-        }
-        callback(true);
+        callback(permission === 'persistent-storage');
       });
     }
 

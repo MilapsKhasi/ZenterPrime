@@ -365,14 +365,6 @@ export const InvoiceThemeCustomizerModal: React.FC<InvoiceThemeCustomizerModalPr
             {/* Preview Utility Strip */}
             <div className="px-4 py-2 bg-white/80 dark:bg-slate-900/80 border-b border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
               <div className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 min-w-0">
-                <span
-                  className="w-2.5 h-2.5 rounded-full shrink-0 border border-black/10"
-                  style={{ backgroundColor: draft.accentColor }}
-                />
-                <span className="font-medium text-slate-800 dark:text-slate-200 truncate">
-                  Live A4 Preview
-                </span>
-                <span aria-hidden="true">·</span>
                 <span className="truncate">{previewData ? `Invoice ${previewData.invoiceNo || 'Active'}` : 'Sample GST Tax Invoice'}</span>
               </div>
 
@@ -496,9 +488,6 @@ export const InvoiceThemeCustomizerModal: React.FC<InvoiceThemeCustomizerModalPr
                     <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                       Choose a GST Invoice Design
                     </h3>
-                    <span className="text-xs text-slate-500 dark:text-slate-400">
-                      10 customizable themes
-                    </span>
                   </div>
 
                   <div className="grid grid-cols-2 gap-3">
@@ -532,9 +521,6 @@ export const InvoiceThemeCustomizerModal: React.FC<InvoiceThemeCustomizerModalPr
                               {tpl.category}
                             </span>
                           </div>
-                          <p className="text-[11.5px] text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-2 leading-snug">
-                            {tpl.tagline}
-                          </p>
                         </button>
                       );
                     })}

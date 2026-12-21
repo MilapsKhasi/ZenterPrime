@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { useLocation } from 'react-router-dom';
-import { Search, Loader2, Trash2, Plus, Wallet, CreditCard, ArrowDownCircle, ArrowUpCircle, Calendar, FileText, Edit, Lock } from 'lucide-react';
+import { Search, Loader2, Trash2, Plus, Wallet, CreditCard, ArrowDownCircle, ArrowUpCircle, Calendar, FileText, Edit, Lock, Share2 } from 'lucide-react';
 import { formatDate, getActiveCompanyId, normalizeBill, safeSupabaseSave, syncTransactionToCashbook, formatCurrency, unsyncTransactionFromCashbook, isRejectedRecord, getLinkedPaymentStatus, sortTransactionsNewestFirst } from '../utils/helpers';
 import Modal from '../components/Modal';
 import DateFilter, { DateFilterHandle } from '../components/DateFilter';
@@ -9,11 +9,14 @@ import ConfirmDialog from '../components/ConfirmDialog';
 import PageHeader from '../components/PageHeader';
 import SectionIcon from '../components/SectionIcon';
 import { supabase } from '../lib/supabase';
+import ShareModal, { type ShareModalPayload } from '../components/ShareModal';
+import { buildVoucherShareMessage } from '../utils/whatsappShare';
 import { ActionMenu } from '../components/ActionMenu';
 import { RejectedEntryDetailsModal, RejectedEntryHistoryModal, buildRejectedActionMenuItems } from '../components/RejectedEntryModals';
 import { restoreRejectedPaymentVoucher, moveRejectedToRecycleBin } from '../utils/rejectionHelper';
 import { useLicense } from '../context/LicenseContext';
 import { useSecurityDemo } from '../context/SecurityDemoContext';
+import { useCompany } from '../context/CompanyContext';
 import { useRowAnimations } from '../hooks/useRowAnimations';
 import { TableAnimationOverlay } from '../components/TableAnimationOverlay';
 
@@ -38,11 +41,13 @@ const Payments: React.FC<PaymentsProps> = ({ typeFilter }) => {
   const location = useLocation();
   const { isReadOnly } = useLicense();
   const { verifyAction } = useSecurityDemo();
+  const { activeCompany } = useCompany();
   const [vouchers, setVouchers] = useState<Voucher[]>([]);
   const [loading, setLoading] = useState(true);
   const [totalReceivables, setTotalReceivables] = useState(0);
   const [totalPayables, setTotalPayables] = useState(0);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [sharePayload, setSharePayload] = useState<ShareModalPayload | null>(null);
   const [deleteDialog, setDeleteDialog] = useState<{ isOpen: boolean; voucher: Voucher | null }>({ isOpen: false, voucher: null });
   const [restoreDialog, setRestoreDialog] = useState<{ isOpen: boolean; voucher: Voucher | null }>({ isOpen: false, voucher: null });
   const [recycleDialog, setRecycleDialog] = useState<{ isOpen: boolean; voucher: Voucher | null }>({ isOpen: false, voucher: null });
@@ -1007,6 +1012,31 @@ const Payments: React.FC<PaymentsProps> = ({ typeFilter }) => {
                                     onClick: () => handleEditVoucher(voucher)
                                   },
                                   {
+                                    label: 'Share',
+                                    icon: Share2,
+                                    onClick: () => {
+                                      const matchedList = voucher.type === 'Receipt' ? customers : vendors;
+                                      const matched = matchedList.find((p: any) => p.name?.trim().toLowerCase() === voucher.party_name?.trim().toLowerCase());
+                                      setSharePayload({
+                                        title: `Share ${voucher.type} Voucher #${voucher.voucher_no}`,
+                                        documentType: `${voucher.type} Voucher`,
+                                        partyName: voucher.party_name,
+                                        partyPhone: matched?.phone || '',
+                                        partyId: matched?.id ?? null,
+                                        defaultMessage: buildVoucherShareMessage({
+                                          voucherType: voucher.type,
+                                          voucherNo: voucher.voucher_no,
+                                          date: voucher.date,
+                                          partyName: voucher.party_name,
+                                          amount: voucher.amount,
+                                          account: voucher.account,
+                                          description: voucher.description,
+                                          companyName: activeCompany?.name
+                                        })
+                                      });
+                                    }
+                                  },
+                                  {
                                     label: 'Delete Voucher',
                                     icon: Trash2,
                                     variant: 'danger',
@@ -1240,6 +1270,36 @@ const Payments: React.FC<PaymentsProps> = ({ typeFilter }) => {
             >
               Cancel
             </button>
+            {partyName.trim() && (
+              <button
+                type="button"
+                onClick={() => {
+                  const matchedList = voucherType === 'Receipt' ? customers : vendors;
+                  const matched = matchedList.find((p: any) => p.name?.trim().toLowerCase() === partyName.trim().toLowerCase());
+                  setSharePayload({
+                    title: `Share ${voucherType} Voucher`,
+                    documentType: `${voucherType} Voucher`,
+                    partyName,
+                    partyPhone: matched?.phone || '',
+                    partyId: matched?.id ?? null,
+                    defaultMessage: buildVoucherShareMessage({
+                      voucherType,
+                      voucherNo: editingVoucher?.voucher_no || 'DRAFT',
+                      date,
+                      partyName,
+                      amount: parseFloat(amount) || 0,
+                      account,
+                      description,
+                      companyName: activeCompany?.name
+                    })
+                  });
+                }}
+                className="px-4 py-2 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium rounded-lg text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>Share</span>
+              </button>
+            )}
             {!editingVoucher && (
               <button
                 type="submit"
@@ -1302,6 +1362,12 @@ const Payments: React.FC<PaymentsProps> = ({ typeFilter }) => {
         onClose={() => setHistoryModalVoucher(null)}
         record={historyModalVoucher}
         recordType="voucher"
+      />
+
+      <ShareModal
+        isOpen={!!sharePayload}
+        onClose={() => setSharePayload(null)}
+        payload={sharePayload}
       />
     </div>
   );

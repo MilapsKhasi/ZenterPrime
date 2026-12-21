@@ -34,15 +34,13 @@ export function buildInvoicePdfFilename(options: {
 }
 
 /**
- * Captures the rendered A4 GST invoice DOM element at crisp 300-DPI quality
- * preserving the exact selected template layout, colors, borders, and fonts,
- * and downloads it directly as an A4 portrait PDF to the user's computer.
+ * Renders any rendered A4 DOM element (GST invoice or Party Ledger sheet)
+ * into an A4 portrait PDF ArrayBuffer while preserving exact layout, theme, and fonts.
  */
-export async function downloadInvoiceElementAsPdf(
-  options: DownloadInvoicePdfOptions
-): Promise<string> {
-  const { element, docTitle, invoiceNo, customerName } = options;
-
+export async function renderElementToPdfArrayBuffer(
+  element: HTMLElement,
+  options?: { pixelRatio?: number }
+): Promise<ArrayBuffer> {
   if (typeof document !== 'undefined' && 'fonts' in document) {
     try {
       await document.fonts.ready;
@@ -51,15 +49,16 @@ export async function downloadInvoiceElementAsPdf(
     }
   }
 
+  const ratio = options?.pixelRatio ?? 2.5;
   const width = element.offsetWidth || 794;
   const height = element.offsetHeight || 1123;
 
   const baseRenderOptions = {
     width,
     height,
-    canvasWidth: Math.round(width * 3),
-    canvasHeight: Math.round(height * 3),
-    pixelRatio: 3,
+    canvasWidth: Math.round(width * ratio),
+    canvasHeight: Math.round(height * ratio),
+    pixelRatio: ratio,
     backgroundColor: '#ffffff',
     cacheBust: false,
     style: {
@@ -73,8 +72,7 @@ export async function downloadInvoiceElementAsPdf(
   try {
     canvas = await toCanvas(element, baseRenderOptions);
   } catch (err) {
-    // Graceful fallback if external font stylesheet cannot be inlined (e.g., offline mode)
-    console.warn('Retrying invoice PDF render without external font embedding:', err);
+    console.warn('Retrying PDF render without external font embedding:', err);
     canvas = await toCanvas(element, {
       ...baseRenderOptions,
       skipFonts: true
@@ -93,8 +91,30 @@ export async function downloadInvoiceElementAsPdf(
   const pageHeight = pdf.internal.pageSize.getHeight(); // 297mm
 
   pdf.addImage(imgData, 'PNG', 0, 0, pageWidth, pageHeight, undefined, 'FAST');
+  return pdf.output('arraybuffer');
+}
 
+/**
+ * Captures the rendered A4 GST invoice DOM element at crisp 300-DPI quality
+ * preserving the exact selected template layout, colors, borders, and fonts,
+ * and downloads it directly as an A4 portrait PDF to the user's computer.
+ */
+export async function downloadInvoiceElementAsPdf(
+  options: DownloadInvoicePdfOptions
+): Promise<string> {
+  const { element, docTitle, invoiceNo, customerName } = options;
+  const buffer = await renderElementToPdfArrayBuffer(element, { pixelRatio: 3 });
+  const blob = new Blob([buffer], { type: 'application/pdf' });
+  const url = URL.createObjectURL(blob);
   const fileName = buildInvoicePdfFilename({ docTitle, invoiceNo, customerName });
-  pdf.save(fileName);
+
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+
   return fileName;
 }

@@ -1,10 +1,10 @@
 import React, { useEffect, useState, useRef } from 'react';
-import { Check, Loader2, Palette, Printer, X } from 'lucide-react';
+import { Check, Loader2, Palette, Printer, Share2, X } from 'lucide-react';
 import { supabase } from '../lib/supabase';
-import { getActiveCompanyId, getAppSettings, parseInvoiceItems } from '../utils/helpers';
+import { getActiveCompanyId, getAppSettings } from '../utils/helpers';
 import {
   GstInvoiceDocument,
-  type GstInvoiceDocumentData,
+  buildGstInvoiceDocumentData,
   numberToWords
 } from './GstInvoiceDocument';
 import { InvoiceThemeCustomizerModal } from './InvoiceThemeCustomizerModal';
@@ -13,7 +13,10 @@ import {
   loadInvoiceTheme,
   type InvoiceThemeConfig
 } from '../utils/invoiceTheme';
-import { downloadInvoiceElementAsPdf } from '../utils/invoicePdfDownload';
+import { buildInvoicePdfFilename, downloadInvoiceElementAsPdf } from '../utils/invoicePdfDownload';
+import { generateInvoicePdfFile, generatePdfFileFromElement } from '../utils/sharePdfGenerator';
+import ShareModal from './ShareModal';
+import { buildDocumentShareMessage } from '../utils/whatsappShare';
 
 export { numberToWords };
 
@@ -22,16 +25,6 @@ interface InvoicePrintModalProps {
   onClose: () => void;
   invoice: any;
 }
-
-const formatInvoiceDate = (dStr: string) => {
-  if (!dStr) return '';
-  const d = new Date(dStr);
-  if (isNaN(d.getTime())) return dStr;
-  const day = String(d.getDate()).padStart(2, '0');
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const year = String(d.getFullYear()).slice(-2);
-  return `${day}/${month}/${year}`;
-};
 
 export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({ isOpen, onClose, invoice }) => {
   const cid = getActiveCompanyId();
@@ -42,6 +35,7 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({ isOpen, on
   const [isThemeModalOpen, setIsThemeModalOpen] = useState(false);
   const [downloadState, setDownloadState] = useState<'idle' | 'generating' | 'done'>('idle');
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [isShareOpen, setIsShareOpen] = useState(false);
   const invoiceRef = useRef<HTMLDivElement>(null);
   const downloadResetTimerRef = useRef<number | null>(null);
 
@@ -118,173 +112,12 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({ isOpen, on
 
   if (!isOpen || !invoice) return null;
 
-  const itemsRaw = invoice?.items_raw || invoice?.items || {};
-  let lineItems: any[] = [];
-  if (Array.isArray(invoice?.items)) {
-    lineItems = invoice.items;
-  } else {
-    lineItems = parseInvoiceItems(itemsRaw);
-  }
-
-  let dutiesAndTaxes: any[] = [];
-  if (Array.isArray(invoice?.duties_and_taxes)) {
-    dutiesAndTaxes = invoice.duties_and_taxes;
-  } else if (Array.isArray(itemsRaw?.duties_and_taxes)) {
-    dutiesAndTaxes = itemsRaw.duties_and_taxes;
-  } else if (Array.isArray(invoice?.items?.duties_and_taxes)) {
-    dutiesAndTaxes = invoice.items.duties_and_taxes;
-  }
-
-  const payment = itemsRaw?.payment_details || invoice?.payment_details || {};
-
-  const isConnectedToRd = Boolean(partnerInfo && partnerInfo.gstin && partnerInfo.gstin.trim().length > 0);
-  const companyName = isConnectedToRd ? partnerInfo.name : (company?.name || 'JAGRUTI');
-  const companyAddress = isConnectedToRd ? (partnerInfo.address || company?.address || '') : (company?.address || '');
-  const companyPhone = company?.phone || partnerInfo?.phone || '';
-  const companyGstin = isConnectedToRd ? partnerInfo.gstin : (company?.gstin || '');
-  const hasGstin = Boolean(companyGstin && companyGstin.trim().length > 0 && companyGstin.toUpperCase() !== 'URD');
-
-  const customerName = invoice.customer_name || invoice.vendor_name || customer?.name || 'KARAN';
-  const customerAddress = customer?.address || '';
-  const customerPhone = customer?.phone || '';
-  const customerGstin = customer?.gstin || '';
-  const customerState = customer?.state || '';
-  const customerCountry = customer?.country || 'India';
-  const customerStateCountry = [customerState, customerCountry].filter(Boolean).join(', ') || 'India';
-
-  const shipToName = customerName;
-  const shipToAddress = customer?.shipping_address || customerAddress;
-
-  const invoiceNo = invoice.invoice_number || invoice.bill_number || '';
-  const invoiceDate = invoice.date ? formatInvoiceDate(invoice.date) : '';
-  const poNumber = payment?.po_number || invoice.po_number || itemsRaw?.po_number || '';
-  const docTitle = itemsRaw?.is_delivery_challan || invoice?.is_delivery_challan ? 'Delivery Challan' : (hasGstin ? 'Tax Invoice' : 'Bill of Supply');
-
-  const gstType = itemsRaw?.gst_type || invoice.gst_type || 'Intra-State';
-  const isInterState = gstType === 'Inter-State' || gstType === 'IGST';
-
-  let totalQty = 0;
-  let totalAmount = 0;
-  let totalCgst = 0;
-  let totalSgst = 0;
-  let totalIgst = 0;
-  let totalSubtotal = 0;
-
-  const calculatedItems = lineItems.map((item: any) => {
-    const qty = parseFloat(item.qty !== undefined ? item.qty : (item.quantity !== undefined ? item.quantity : 0)) || 0;
-    const rate = parseFloat(item.rate !== undefined ? item.rate : 0) || 0;
-    const taxRate = hasGstin ? (parseFloat(item.tax !== undefined ? item.tax : (item.tax_rate !== undefined ? item.tax_rate : (item.gst || 0))) || 0) : 0;
-    const amount = parseFloat(item.amount !== undefined ? item.amount : (item.taxableAmount !== undefined ? item.taxableAmount : 0)) || (qty * rate);
-
-    let cgst = 0;
-    let sgst = 0;
-    let igst = 0;
-
-    if (item.cgst !== undefined) {
-      cgst = parseFloat(item.cgst) || 0;
-    }
-    if (item.sgst !== undefined) {
-      sgst = parseFloat(item.sgst) || 0;
-    }
-    if (item.igst !== undefined) {
-      igst = parseFloat(item.igst) || 0;
-    }
-
-    if (hasGstin && item.cgst === undefined && item.sgst === undefined && item.igst === undefined) {
-      if (isInterState) {
-        igst = amount * (taxRate / 100);
-      } else {
-        cgst = amount * (taxRate / 2 / 100);
-        sgst = amount * (taxRate / 2 / 100);
-      }
-    }
-
-    const subtotal = item.total !== undefined
-      ? parseFloat(item.total)
-      : (item.itemTotal !== undefined
-        ? parseFloat(item.itemTotal)
-        : (amount + (isInterState ? igst : (cgst + sgst))));
-
-    totalQty += qty;
-    totalAmount += amount;
-    totalCgst += cgst;
-    totalSgst += sgst;
-    totalIgst += igst;
-    totalSubtotal += subtotal;
-
-    return {
-      name: item.particulars || item.itemName || item.name || '',
-      hsn: item.hsn || item.hsnCode || '',
-      qty,
-      rate,
-      amount,
-      taxRate,
-      cgst,
-      sgst,
-      igst,
-      subtotal
-    };
+  const docData = buildGstInvoiceDocumentData({
+    invoice,
+    company,
+    partnerInfo,
+    customer
   });
-
-  const appliedCharges = dutiesAndTaxes
-    .filter((d: any) => {
-      const amt = parseFloat(d.amount) || 0;
-      return amt !== 0 && !['CGST', 'SGST', 'IGST'].includes((d.name || '').toUpperCase());
-    })
-    .map((d: any) => ({
-      name: d.name || 'Charge',
-      amount: parseFloat(d.amount) || 0,
-      type: d.type
-    }));
-
-  const sumAdditionalCharges = appliedCharges.reduce((acc: number, d) => {
-    const amt = parseFloat(String(d.amount)) || 0;
-    return acc + (d.type === 'Deduction' ? -Math.abs(amt) : amt);
-  }, 0);
-
-  const taxableVal = invoice.total_without_gst !== undefined ? parseFloat(invoice.total_without_gst) : totalAmount;
-  const gstVal = hasGstin ? (invoice.total_gst !== undefined ? parseFloat(invoice.total_gst) : (isInterState ? totalIgst : (totalCgst + totalSgst))) : 0;
-  const grandTotalVal = invoice.grand_total !== undefined && hasGstin ? parseFloat(invoice.grand_total) : (taxableVal + gstVal + sumAdditionalCharges);
-
-  const bankName = payment?.bank_name || company?.bank_name || company?.raw_data?.bank_name || '';
-  const bankHolder = payment?.account_holder || company?.account_holder || company?.account_name || company?.raw_data?.account_holder || '';
-  const bankAccount = payment?.account_number || company?.account_number || company?.raw_data?.account_number || '';
-  const bankIfsc = payment?.ifsc || company?.ifsc_code || company?.ifsc || company?.raw_data?.ifsc || '';
-
-  const docData: GstInvoiceDocumentData = {
-    docTitle,
-    companyName,
-    companyAddress,
-    companyPhone,
-    companyGstin,
-    hasGstin,
-    customerName,
-    customerAddress,
-    customerPhone,
-    customerGstin,
-    customerStateCountry,
-    shipToName,
-    shipToAddress,
-    invoiceNo,
-    invoiceDate,
-    poNumber,
-    isInterState,
-    items: calculatedItems,
-    totalQty,
-    totalAmount,
-    totalCgst,
-    totalSgst,
-    totalIgst,
-    totalSubtotal,
-    appliedCharges,
-    taxableVal,
-    gstVal,
-    grandTotalVal,
-    bankName,
-    bankHolder,
-    bankAccount,
-    bankIfsc
-  };
 
   const activeTemplate = getTemplateById(invoiceTheme.templateId);
 
@@ -301,9 +134,9 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({ isOpen, on
     try {
       await downloadInvoiceElementAsPdf({
         element: invoiceRef.current,
-        docTitle,
-        invoiceNo,
-        customerName
+        docTitle: docData.docTitle,
+        invoiceNo: docData.invoiceNo,
+        customerName: docData.customerName
       });
       setDownloadState('done');
       downloadResetTimerRef.current = window.setTimeout(() => {
@@ -418,6 +251,15 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({ isOpen, on
           <div className="flex items-center gap-2.5">
             <button
               type="button"
+              onClick={() => setIsShareOpen(true)}
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700/80 text-slate-700 dark:text-slate-100 text-xs font-medium transition-colors cursor-pointer"
+            >
+              <Share2 className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+              <span>Share</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setIsThemeModalOpen(true)}
               className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700/80 text-slate-700 dark:text-slate-100 text-xs font-medium transition-colors cursor-pointer"
             >
@@ -494,6 +336,56 @@ export const InvoicePrintModal: React.FC<InvoicePrintModalProps> = ({ isOpen, on
         onClose={() => setIsThemeModalOpen(false)}
         previewData={docData}
         onSaved={(savedTheme) => setInvoiceTheme(savedTheme)}
+      />
+
+      <ShareModal
+        isOpen={isShareOpen}
+        onClose={() => setIsShareOpen(false)}
+        payload={
+          isShareOpen
+            ? {
+                title: `Share ${docData.docTitle} #${docData.invoiceNo}`,
+                documentType: docData.docTitle,
+                partyName: docData.customerName,
+                partyPhone: customer?.phone || invoice?.party_phone || '',
+                partyId: customer?.id || invoice?.party_id || invoice?.customer_id || null,
+                defaultMessage: buildDocumentShareMessage({
+                  documentLabel: docData.docTitle,
+                  docNumber: docData.invoiceNo,
+                  date: invoice?.date,
+                  partyName: docData.customerName,
+                  taxableAmount: docData.taxableVal,
+                  gstAmount: docData.gstVal,
+                  grandTotal: docData.grandTotalVal,
+                  status: invoice?.status,
+                  outstanding: invoice?.outstanding,
+                  companyName: docData.companyName
+                }),
+                generatePdfFile: async () => {
+                  if (invoiceRef.current) {
+                    const fileName = buildInvoicePdfFilename({
+                      docTitle: docData.docTitle,
+                      invoiceNo: docData.invoiceNo,
+                      customerName: docData.customerName
+                    });
+                    return generatePdfFileFromElement({
+                      element: invoiceRef.current,
+                      fileName,
+                      pixelRatio: 2.5
+                    });
+                  }
+                  return generateInvoicePdfFile({
+                    invoice,
+                    companyId: cid,
+                    companyInfo: company,
+                    partnerInfo,
+                    customer
+                  });
+                },
+                onDownloadPdf: handleDownloadInvoice
+              }
+            : null
+        }
       />
     </div>
   );

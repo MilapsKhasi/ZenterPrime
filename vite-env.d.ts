@@ -3,6 +3,7 @@
 interface ImportMetaEnv {
   readonly VITE_SUPABASE_URL: string
   readonly VITE_SUPABASE_ANON_KEY: string
+  readonly VITE_LICENSE_PUBLIC_KEY?: string
 }
 
 interface ImportMeta {
@@ -51,6 +52,7 @@ interface ElectronLicenseAPI {
     token: string;
     supabaseUrl: string;
     supabaseAnonKey: string;
+    apiBaseUrl?: string;
     deviceFingerprint?: string;
     deviceName?: string;
     offlineHint?: boolean;
@@ -59,6 +61,7 @@ interface ElectronLicenseAPI {
     token: string;
     supabaseUrl: string;
     supabaseAnonKey: string;
+    apiBaseUrl?: string;
     licenseKey: string;
     deviceFingerprint?: string;
     deviceName?: string;
@@ -68,6 +71,7 @@ interface ElectronLicenseAPI {
     token: string;
     supabaseUrl: string;
     supabaseAnonKey: string;
+    apiBaseUrl?: string;
     deviceFingerprint?: string;
     deviceName?: string;
   }) => Promise<any>;
@@ -75,6 +79,7 @@ interface ElectronLicenseAPI {
     token: string;
     supabaseUrl: string;
     supabaseAnonKey: string;
+    apiBaseUrl?: string;
     deviceFingerprint?: string;
     deviceName?: string;
     releaseDeviceId?: string | null;

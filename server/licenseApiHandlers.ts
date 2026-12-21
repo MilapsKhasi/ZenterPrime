@@ -14,6 +14,11 @@ import {
   type LicenseLifecycleState,
   type LicensePlanId
 } from '../lib/licensing.js';
+import {
+  buildSignedEntitlementClaims,
+  getLicensePublicKeyInfo,
+  signEntitlementToken
+} from './licenseSigning.js';
 import type { ApiRequest, ApiResponse } from './deviceApiHandlers.js';
 import {
   validatePinFormat,
@@ -211,10 +216,8 @@ function isMissingRpcError(err: any): boolean {
   );
 }
 
-const BUILTIN_DEVELOPER_EMAILS = ['khasimilap@gmail.com', 'jagrutikhasi@gmail.com'] as const;
-
 function getConfiguredDeveloperEmails(): Set<string> {
-  const set = new Set<string>(BUILTIN_DEVELOPER_EMAILS);
+  const set = new Set<string>();
   const raw = String(process.env.DEVELOPER_EMAILS || '').trim();
   if (!raw) return set;
   for (const part of raw.split(',')) {
@@ -279,10 +282,359 @@ export function applyDeveloperExemption(snapshot: AccountLicenseSnapshot): Accou
   };
 }
 
-export function signLicenseSnapshot(rawSnapshot: AccountLicenseSnapshot): AccountLicenseSnapshot {
+const VERIFIED_PAYMENT_STATUSES = new Set([
+  'paid',
+  'captured',
+  'verified',
+  'succeeded',
+  'completed',
+  'settled',
+  'authorized_and_captured',
+  'success'
+]);
+
+const REJECTED_PAYMENT_STATUSES = new Set([
+  'unpaid',
+  'pending',
+  'failed',
+  'refunded',
+  'created',
+  'attempted',
+  'cancelled',
+  'canceled',
+  'disputed',
+  'chargeback',
+  'expired',
+  'none'
+]);
+
+const APPROVED_LICENSE_STATUSES = new Set([
+  'approved',
+  'active',
+  'verified',
+  'auto_approved'
+]);
+
+const REJECTED_APPROVAL_STATUSES = new Set([
+  'pending',
+  'pending_approval',
+  'rejected',
+  'denied',
+  'suspended',
+  'revoked',
+  'unapproved',
+  'hold',
+  'blocked'
+]);
+
+export interface LicenseRecordAuthorizationResult {
+  authorizedForActiveUse: boolean;
+  authorizedForActivation: boolean;
+  paymentVerified: boolean;
+  approved: boolean;
+  ownershipValid: boolean;
+  statusCategory:
+    | 'active'
+    | 'pending_activation'
+    | 'expired'
+    | 'revoked'
+    | 'cancelled'
+    | 'unpaid'
+    | 'unapproved'
+    | 'ownership_mismatch'
+    | 'invalid';
+  code?: string;
+  error?: string;
+}
+
+/**
+ * Authoritative backend validator for a license row.
+ * Enforces:
+ *   1. Account ownership (user_id / owner_user_id / email / owner_email)
+ *   2. Payment verification (explicitly rejects unpaid/pending/failed/refunded/unverified payments)
+ *   3. License approval status (explicitly rejects pending/rejected/suspended/unapproved rows)
+ *   4. License lifecycle status & expiration against trusted server time
+ */
+export function validateLicenseRecordAuthorization(
+  licRow: any,
+  auth?: { userId?: string | null; email?: string | null } | null,
+  nowMs: number = Date.now(),
+  options?: { allowUnownedEmailMatch?: boolean }
+): LicenseRecordAuthorizationResult {
+  if (!licRow || typeof licRow !== 'object') {
+    return {
+      authorizedForActiveUse: false,
+      authorizedForActivation: false,
+      paymentVerified: false,
+      approved: false,
+      ownershipValid: false,
+      statusCategory: 'invalid',
+      code: 'KEY_NOT_FOUND',
+      error: 'License record does not exist.'
+    };
+  }
+
+  // 1. Account ownership check
+  const authUserId = auth?.userId ? String(auth.userId).trim() : '';
+  const authEmail = auth?.email ? String(auth.email).trim().toLowerCase() : '';
+  const rowUserId = licRow.user_id ? String(licRow.user_id).trim() : '';
+  const rowOwnerUserId = licRow.owner_user_id ? String(licRow.owner_user_id).trim() : '';
+  const rowEmail = licRow.email ? String(licRow.email).trim().toLowerCase() : '';
+  const rowOwnerEmail = licRow.owner_email ? String(licRow.owner_email).trim().toLowerCase() : '';
+
+  if (authUserId) {
+    if (rowUserId && rowUserId !== authUserId) {
+      return {
+        authorizedForActiveUse: false,
+        authorizedForActivation: false,
+        paymentVerified: false,
+        approved: false,
+        ownershipValid: false,
+        statusCategory: 'ownership_mismatch',
+        code: 'OWNED_BY_ANOTHER_ACCOUNT',
+        error: 'This license key is already linked to another ZenterPrime account.'
+      };
+    }
+    if (rowOwnerUserId && rowOwnerUserId !== authUserId) {
+      return {
+        authorizedForActiveUse: false,
+        authorizedForActivation: false,
+        paymentVerified: false,
+        approved: false,
+        ownershipValid: false,
+        statusCategory: 'ownership_mismatch',
+        code: 'OWNED_BY_ANOTHER_ACCOUNT',
+        error: 'This license key is already linked to another ZenterPrime account.'
+      };
+    }
+  }
+
+  if (authEmail) {
+    if (rowEmail && rowEmail !== authEmail) {
+      return {
+        authorizedForActiveUse: false,
+        authorizedForActivation: false,
+        paymentVerified: false,
+        approved: false,
+        ownershipValid: false,
+        statusCategory: 'ownership_mismatch',
+        code: 'EMAIL_MISMATCH',
+        error: 'This license key is issued to a different email address. Sign in with the purchasing account email.'
+      };
+    }
+    if (rowOwnerEmail && rowOwnerEmail !== authEmail) {
+      return {
+        authorizedForActiveUse: false,
+        authorizedForActivation: false,
+        paymentVerified: false,
+        approved: false,
+        ownershipValid: false,
+        statusCategory: 'ownership_mismatch',
+        code: 'EMAIL_MISMATCH',
+        error: 'This license key is issued to a different email address. Sign in with the purchasing account email.'
+      };
+    }
+  }
+
+  // If verifying active use for an account, ensure the row actually belongs to that account (userId or email)
+  const hasExplicitOwnerMatch =
+    !auth ||
+    (!authUserId && !authEmail) ||
+    Boolean(
+      (authUserId && (rowUserId === authUserId || rowOwnerUserId === authUserId)) ||
+        (authEmail && (rowEmail === authEmail || rowOwnerEmail === authEmail)) ||
+        (options?.allowUnownedEmailMatch && !rowUserId && !rowOwnerUserId && !rowEmail && !rowOwnerEmail)
+    );
+
+  if (!hasExplicitOwnerMatch) {
+    return {
+      authorizedForActiveUse: false,
+      authorizedForActivation: false,
+      paymentVerified: false,
+      approved: false,
+      ownershipValid: false,
+      statusCategory: 'ownership_mismatch',
+      code: 'OWNED_BY_ANOTHER_ACCOUNT',
+      error: 'This license does not belong to the authenticated account.'
+    };
+  }
+
+  const meta = licRow.metadata && typeof licRow.metadata === 'object' ? licRow.metadata : {};
+
+  // 2. Payment verification check
+  const rawPaymentStatus = String(
+    licRow.payment_status ??
+      licRow.razorpay_payment_status ??
+      meta.payment_status ??
+      meta.razorpay_payment_status ??
+      ''
+  )
+    .trim()
+    .toLowerCase();
+
+  let paymentVerified = true;
+  if (
+    licRow.is_paid === false ||
+    licRow.payment_verified === false ||
+    meta.is_paid === false ||
+    meta.payment_verified === false
+  ) {
+    paymentVerified = false;
+  } else if (rawPaymentStatus) {
+    if (REJECTED_PAYMENT_STATUSES.has(rawPaymentStatus) || !VERIFIED_PAYMENT_STATUSES.has(rawPaymentStatus)) {
+      paymentVerified = false;
+    }
+  }
+
+  // 3. Approval verification check
+  const rawApprovalStatus = String(
+    licRow.approval_status ?? meta.approval_status ?? ''
+  )
+    .trim()
+    .toLowerCase();
+
+  let approved = true;
+  if (
+    licRow.is_approved === false ||
+    licRow.approved === false ||
+    meta.is_approved === false ||
+    meta.approved === false
+  ) {
+    approved = false;
+  } else if (rawApprovalStatus) {
+    if (REJECTED_APPROVAL_STATUSES.has(rawApprovalStatus) || !APPROVED_LICENSE_STATUSES.has(rawApprovalStatus)) {
+      approved = false;
+    }
+  }
+
+  // 4. Lifecycle status & expiry verification
+  const rawStatus = String(licRow.status || licRow.license_status || '').trim().toLowerCase();
+  const rawBilling = String(licRow.billing_cycle || licRow.billing_period || 'monthly').trim().toLowerCase();
+  const expMs = licRow.expires_at ? Date.parse(String(licRow.expires_at)) : NaN;
+  const isExpiredByTime = rawBilling !== 'lifetime' && !Number.isNaN(expMs) && nowMs >= expMs;
+
+  if (rawStatus === 'revoked' || rawStatus === 'suspended') {
+    return {
+      authorizedForActiveUse: false,
+      authorizedForActivation: false,
+      paymentVerified,
+      approved: false,
+      ownershipValid: true,
+      statusCategory: 'revoked',
+      code: 'LICENSE_REVOKED',
+      error: 'This license key has been revoked and cannot be used.'
+    };
+  }
+
+  if (rawStatus === 'cancelled' || rawStatus === 'canceled') {
+    return {
+      authorizedForActiveUse: false,
+      authorizedForActivation: false,
+      paymentVerified,
+      approved,
+      ownershipValid: true,
+      statusCategory: 'cancelled',
+      code: 'LICENSE_CANCELLED',
+      error: 'This license subscription has been cancelled.'
+    };
+  }
+
+  if (rawStatus === 'unpaid' || rawStatus === 'payment_pending' || rawStatus === 'payment_failed' || !paymentVerified) {
+    return {
+      authorizedForActiveUse: false,
+      authorizedForActivation: false,
+      paymentVerified: false,
+      approved,
+      ownershipValid: true,
+      statusCategory: 'unpaid',
+      code: 'PAYMENT_UNVERIFIED',
+      error: 'Payment for this license has not been verified yet. Complete payment verification to unlock access.'
+    };
+  }
+
+  if (rawStatus === 'unapproved' || rawStatus === 'rejected' || rawStatus === 'pending_approval' || !approved) {
+    return {
+      authorizedForActiveUse: false,
+      authorizedForActivation: false,
+      paymentVerified,
+      approved: false,
+      ownershipValid: true,
+      statusCategory: 'unapproved',
+      code: 'LICENSE_UNAPPROVED',
+      error: 'This license has not been approved yet and cannot grant access.'
+    };
+  }
+
+  if (rawStatus === 'expired' || isExpiredByTime) {
+    return {
+      authorizedForActiveUse: false,
+      authorizedForActivation: false,
+      paymentVerified,
+      approved,
+      ownershipValid: true,
+      statusCategory: 'expired',
+      code: 'LICENSE_EXPIRED',
+      error: 'This license has expired. Please renew your ZenterPrime plan.'
+    };
+  }
+
+  const isRowActiveFlag = licRow.is_active === true || licRow.isActive === true;
+
+  if (rawStatus === 'pending_activation' && !isRowActiveFlag) {
+    return {
+      authorizedForActiveUse: false,
+      authorizedForActivation: true,
+      paymentVerified: true,
+      approved: true,
+      ownershipValid: true,
+      statusCategory: 'pending_activation'
+    };
+  }
+
+  if (rawStatus === 'active' || (rawStatus === '' && isRowActiveFlag)) {
+    return {
+      authorizedForActiveUse: true,
+      authorizedForActivation: true,
+      paymentVerified: true,
+      approved: true,
+      ownershipValid: true,
+      statusCategory: 'active'
+    };
+  }
+
+  return {
+    authorizedForActiveUse: false,
+    authorizedForActivation: false,
+    paymentVerified,
+    approved,
+    ownershipValid: true,
+    statusCategory: 'invalid',
+    code: 'LICENSE_INVALID_STATUS',
+    error: 'This license is not in an active or approved state.'
+  };
+}
+
+export function signLicenseSnapshot(
+  rawSnapshot: AccountLicenseSnapshot,
+  meta?: { paymentVerified?: boolean; approved?: boolean }
+): AccountLicenseSnapshot {
   const snapshot = applyDeveloperExemption(rawSnapshot);
-  const signedAt = new Date().toISOString();
-  const offlineGraceUntil = computeOfflineGraceUntil(snapshot);
+  const signedAt = snapshot.serverTime || new Date().toISOString();
+  const signedAtMs = Date.parse(signedAt);
+  const effectiveNowMs = Number.isNaN(signedAtMs) ? Date.now() : signedAtMs;
+  const offlineGraceUntil = computeOfflineGraceUntil(snapshot, effectiveNowMs);
+
+  const isPaidActive =
+    snapshot.lifecycleState === 'active_monthly' ||
+    snapshot.lifecycleState === 'active_yearly' ||
+    snapshot.lifecycleState === 'active_lifetime';
+  const paymentVerified = Boolean(
+    snapshot.isDeveloper || (meta?.paymentVerified !== undefined ? meta.paymentVerified : isPaidActive)
+  );
+  const approved = Boolean(
+    snapshot.isDeveloper || (meta?.approved !== undefined ? meta.approved : isPaidActive || snapshot.lifecycleState === 'trial')
+  );
+
   const canonicalPayload = JSON.stringify({
     userId: snapshot.userId,
     email: snapshot.email,
@@ -291,6 +643,8 @@ export function signLicenseSnapshot(rawSnapshot: AccountLicenseSnapshot): Accoun
     plan: snapshot.plan,
     billingCycle: snapshot.billingCycle,
     expiresAt: snapshot.expiresAt,
+    paymentVerified,
+    approved,
     isDeveloper: Boolean(snapshot.isDeveloper),
     offlineGraceUntil,
     signedAt
@@ -300,12 +654,44 @@ export function signLicenseSnapshot(rawSnapshot: AccountLicenseSnapshot): Accoun
     .update(canonicalPayload)
     .digest('hex');
 
+  const claims = buildSignedEntitlementClaims(snapshot, {
+    issuedAt: signedAt,
+    offlineGraceUntil,
+    paymentVerified,
+    approved
+  });
+  const entitlementToken = signEntitlementToken(claims);
+
   return {
     ...snapshot,
+    paymentVerified,
+    approved,
     signedAt,
     offlineGraceUntil,
-    signature
+    signature,
+    entitlementToken
   };
+}
+
+export async function handleLicensePublicKey(req: ApiRequest, res: ApiResponse): Promise<void> {
+  const method = (req.method || '').toUpperCase();
+  if (method !== 'GET') {
+    sendJson(
+      res,
+      405,
+      { success: false, error: `Method ${method || 'UNKNOWN'} not allowed. Use GET.` },
+      { Allow: 'GET' }
+    );
+    return;
+  }
+
+  const info = getLicensePublicKeyInfo();
+  sendJson(res, 200, {
+    success: true,
+    alg: info.alg,
+    keyId: info.keyId,
+    publicKeyPem: info.publicKeyPem
+  });
 }
 
 function sanitizeFingerprint(raw: unknown): string | null {
@@ -332,31 +718,41 @@ function coerceRpcSnapshot(rpcData: any, auth?: AuthContext): AccountLicenseSnap
     : ((rpcData.lifecycleState || 'no_paid_license') as LicenseLifecycleState);
   const entitlements = computeEntitlements(lifecycleState, plan);
   const beaconRaw = rpcData.beacon || {};
+  const isPaid =
+    lifecycleState === 'active_monthly' ||
+    lifecycleState === 'active_yearly' ||
+    lifecycleState === 'active_lifetime';
 
-  return signLicenseSnapshot({
-    serverTime: rpcData.serverTime || new Date().toISOString(),
-    userId: String(rpcData.userId),
-    email: String(rpcData.email || auth?.email || '').toLowerCase(),
-    licenseId: rpcData.licenseId ? String(rpcData.licenseId) : null,
-    licenseKeyMasked: rpcData.licenseKeyMasked ? String(rpcData.licenseKeyMasked) : null,
-    lifecycleState,
-    plan,
-    billingCycle: (isDeveloper ? 'lifetime' : (rpcData.billingCycle || null)) as BillingCycle,
-    priceInr: typeof rpcData.priceInr === 'number' ? rpcData.priceInr : null,
-    startsAt: rpcData.startsAt || null,
-    expiresAt: isDeveloper ? null : (rpcData.expiresAt || null),
-    trialStart: rpcData.trialStart || null,
-    trialEnd: rpcData.trialEnd || null,
-    trialActive: isDeveloper ? false : Boolean(rpcData.trialActive),
-    isDeveloper,
-    workspaceCount: typeof rpcData.workspaceCount === 'number' ? rpcData.workspaceCount : 0,
-    entitlements,
-    beacon: {
-      status: isDeveloper ? 'authorized' : (beaconRaw.status || 'not_applicable'),
-      maxDevices: typeof beaconRaw.maxDevices === 'number' ? beaconRaw.maxDevices : entitlements.maxDevices,
-      activeDevices: Array.isArray(beaconRaw.activeDevices) ? beaconRaw.activeDevices : []
+  return signLicenseSnapshot(
+    {
+      serverTime: rpcData.serverTime || new Date().toISOString(),
+      userId: String(rpcData.userId),
+      email: String(rpcData.email || auth?.email || '').toLowerCase(),
+      licenseId: rpcData.licenseId ? String(rpcData.licenseId) : null,
+      licenseKeyMasked: rpcData.licenseKeyMasked ? String(rpcData.licenseKeyMasked) : null,
+      lifecycleState,
+      plan,
+      billingCycle: (isDeveloper ? 'lifetime' : (rpcData.billingCycle || null)) as BillingCycle,
+      priceInr: typeof rpcData.priceInr === 'number' ? rpcData.priceInr : null,
+      startsAt: rpcData.startsAt || null,
+      expiresAt: isDeveloper ? null : (rpcData.expiresAt || null),
+      trialStart: rpcData.trialStart || null,
+      trialEnd: rpcData.trialEnd || null,
+      trialActive: isDeveloper ? false : Boolean(rpcData.trialActive),
+      isDeveloper,
+      workspaceCount: typeof rpcData.workspaceCount === 'number' ? rpcData.workspaceCount : 0,
+      entitlements,
+      beacon: {
+        status: isDeveloper ? 'authorized' : (beaconRaw.status || 'not_applicable'),
+        maxDevices: typeof beaconRaw.maxDevices === 'number' ? beaconRaw.maxDevices : entitlements.maxDevices,
+        activeDevices: Array.isArray(beaconRaw.activeDevices) ? beaconRaw.activeDevices : []
+      }
+    },
+    {
+      paymentVerified: isDeveloper || (rpcData.paymentVerified !== undefined ? Boolean(rpcData.paymentVerified) : isPaid),
+      approved: isDeveloper || (rpcData.approved !== undefined ? Boolean(rpcData.approved) : isPaid || lifecycleState === 'trial')
     }
-  });
+  );
 }
 
 function resolvePriceInr(plan: LicensePlanId, billing: BillingCycle): number | null {
@@ -373,20 +769,26 @@ function resolvePriceInr(plan: LicensePlanId, billing: BillingCycle): number | n
   return null;
 }
 
-export function pickPrimaryLicenseRow(rows: any[]): any | null {
+export function pickPrimaryLicenseRow(
+  rows: any[],
+  auth?: { userId?: string | null; email?: string | null } | null,
+  nowMs: number = Date.now()
+): any | null {
   if (!Array.isArray(rows) || rows.length === 0) return null;
   const rank = (row: any): number => {
     const isDev =
       isDeveloperFlagEnabled(row?.is_developer) ||
       isDeveloperFlagEnabled(row?.metadata?.is_developer);
     if (isDev) return 0;
-    const s = String(row?.status || row?.license_status || '').toLowerCase();
-    if (s === 'active' || row?.is_active === true || row?.isActive === true) return 1;
-    if (s === 'pending_activation') return 2;
-    if (s === 'expired') return 3;
-    if (s === 'cancelled') return 4;
-    if (s === 'revoked') return 5;
-    return 6;
+    const check = validateLicenseRecordAuthorization(row, auth, nowMs);
+    if (check.authorizedForActiveUse) return 1;
+    if (check.statusCategory === 'pending_activation') return 2;
+    if (check.statusCategory === 'expired') return 3;
+    if (check.statusCategory === 'cancelled') return 4;
+    if (check.statusCategory === 'revoked') return 5;
+    if (check.statusCategory === 'unpaid' || check.statusCategory === 'unapproved') return 6;
+    if (check.statusCategory === 'ownership_mismatch') return 8;
+    return 7;
   };
   return [...rows].sort((a, b) => {
     const diff = rank(a) - rank(b);
@@ -410,44 +812,49 @@ export function evaluateAccountLicenseState(params: {
   const { auth, profile, licenseRows, workspaceCount } = params;
   const now = params.now || new Date();
   const nowMs = now.getTime();
-  const licRow = pickPrimaryLicenseRow(licenseRows);
+  const licRow = pickPrimaryLicenseRow(licenseRows, auth, nowMs);
 
   // Check profiles.is_developer (YES/true) FIRST — bypass the trial system completely for developer accounts
   const isDeveloper = isServerDeveloperAccount(auth, profile, licRow);
   if (isDeveloper) {
     const devEntitlements = computeEntitlements('active_lifetime', 'professional');
-    return signLicenseSnapshot({
-      serverTime: now.toISOString(),
-      userId: auth.userId,
-      email: auth.email,
-      licenseId: licRow?.id ? String(licRow.id) : null,
-      licenseKeyMasked: maskLicenseKey(licRow?.license_key),
-      lifecycleState: 'active_lifetime',
-      plan: 'professional',
-      billingCycle: 'lifetime',
-      priceInr: null,
-      startsAt: profile?.created_at || auth.createdAt || now.toISOString(),
-      expiresAt: null,
-      trialStart: null,
-      trialEnd: null,
-      trialActive: false,
-      isDeveloper: true,
-      workspaceCount,
-      entitlements: devEntitlements,
-      beacon: {
-        status: 'authorized',
-        maxDevices: devEntitlements.maxDevices,
-        activeDevices: []
-      }
-    });
+    return signLicenseSnapshot(
+      {
+        serverTime: now.toISOString(),
+        userId: auth.userId,
+        email: auth.email,
+        licenseId: licRow?.id ? String(licRow.id) : null,
+        licenseKeyMasked: maskLicenseKey(licRow?.license_key),
+        lifecycleState: 'active_lifetime',
+        plan: 'professional',
+        billingCycle: 'lifetime',
+        priceInr: null,
+        startsAt: profile?.created_at || auth.createdAt || now.toISOString(),
+        expiresAt: null,
+        trialStart: null,
+        trialEnd: null,
+        trialActive: false,
+        isDeveloper: true,
+        workspaceCount,
+        entitlements: devEntitlements,
+        beacon: {
+          status: 'authorized',
+          maxDevices: devEntitlements.maxDevices,
+          activeDevices: []
+        }
+      },
+      { paymentVerified: true, approved: true }
+    );
   }
 
   // Trial strictly anchored to backend account creation / profile.trial_start (never reset)
   const trialStart = profile?.trial_start || profile?.created_at || auth.createdAt || now.toISOString();
+  const trialStartMs = Date.parse(trialStart);
   const trialEnd =
     profile?.trial_end ||
-    new Date(new Date(trialStart).getTime() + 14 * 24 * 60 * 60 * 1000).toISOString();
-  const trialActive = nowMs < Date.parse(trialEnd);
+    new Date((Number.isNaN(trialStartMs) ? nowMs : trialStartMs) + 14 * 24 * 60 * 60 * 1000).toISOString();
+  const trialEndMs = Date.parse(trialEnd);
+  const trialActive = !Number.isNaN(trialEndMs) && nowMs < trialEndMs;
 
   let plan: LicensePlanId = 'none';
   let billingCycle: BillingCycle = null;
@@ -455,46 +862,60 @@ export function evaluateAccountLicenseState(params: {
   let startsAt: string | null = null;
   let expiresAt: string | null = null;
   let priceInr: number | null = null;
+  let paymentVerified = false;
+  let approved = false;
+  let effectiveLicRow: any = null;
 
   if (licRow) {
-    plan = normalizePlanId(licRow.plan || licRow.license_type || 'standard');
-    if (plan === 'none' || plan === 'trial') plan = 'standard';
+    const authCheck = validateLicenseRecordAuthorization(licRow, auth, nowMs);
 
-    const rawBilling = String(licRow.billing_cycle || licRow.billing_period || 'monthly').toLowerCase();
-    billingCycle =
-      rawBilling === 'yearly' || rawBilling === 'annual'
-        ? 'yearly'
-        : rawBilling === 'lifetime'
-        ? 'lifetime'
-        : 'monthly';
-    priceInr = typeof licRow.price_inr === 'number' ? licRow.price_inr : resolvePriceInr(plan, billingCycle);
-    startsAt = licRow.starts_at || licRow.activated_at || licRow.created_at || null;
-    expiresAt = billingCycle === 'lifetime' ? null : (licRow.expires_at || null);
+    // Never grant or attribute a license row belonging to a different user/email
+    if (authCheck.ownershipValid) {
+      effectiveLicRow = licRow;
+      paymentVerified = authCheck.paymentVerified;
+      approved = authCheck.approved;
 
-    const rawStatus = String(licRow.status || licRow.license_status || '').toLowerCase();
-    const isRowActiveFlag = licRow.is_active === true || licRow.isActive === true;
+      plan = normalizePlanId(licRow.plan || licRow.license_type || 'standard');
+      if (plan === 'none' || plan === 'trial') plan = 'standard';
 
-    if (rawStatus === 'revoked') {
-      lifecycleState = 'revoked';
-    } else if (rawStatus === 'cancelled') {
-      lifecycleState = 'cancelled';
-    } else if (rawStatus === 'pending_activation' && !isRowActiveFlag) {
-      lifecycleState = 'pending_activation';
-    } else if (
-      rawStatus === 'expired' ||
-      (billingCycle !== 'lifetime' && expiresAt && nowMs >= Date.parse(expiresAt))
-    ) {
-      lifecycleState = 'expired';
-    } else if (rawStatus === 'active' || isRowActiveFlag) {
-      lifecycleState =
-        billingCycle === 'lifetime'
-          ? 'active_lifetime'
-          : billingCycle === 'yearly'
-          ? 'active_yearly'
-          : 'active_monthly';
+      const rawBilling = String(licRow.billing_cycle || licRow.billing_period || 'monthly').toLowerCase();
+      billingCycle =
+        rawBilling === 'yearly' || rawBilling === 'annual'
+          ? 'yearly'
+          : rawBilling === 'lifetime'
+          ? 'lifetime'
+          : 'monthly';
+      priceInr = typeof licRow.price_inr === 'number' ? licRow.price_inr : resolvePriceInr(plan, billingCycle);
+      startsAt = licRow.starts_at || licRow.activated_at || licRow.created_at || null;
+      expiresAt = billingCycle === 'lifetime' ? null : (licRow.expires_at || null);
+
+      if (authCheck.statusCategory === 'revoked') {
+        lifecycleState = 'revoked';
+      } else if (authCheck.statusCategory === 'cancelled') {
+        lifecycleState = 'cancelled';
+      } else if (authCheck.statusCategory === 'expired') {
+        lifecycleState = 'expired';
+      } else if (
+        authCheck.statusCategory === 'pending_activation' ||
+        authCheck.statusCategory === 'unpaid' ||
+        authCheck.statusCategory === 'unapproved'
+      ) {
+        lifecycleState = 'pending_activation';
+      } else if (authCheck.authorizedForActiveUse && authCheck.paymentVerified && authCheck.approved) {
+        lifecycleState =
+          billingCycle === 'lifetime'
+            ? 'active_lifetime'
+            : billingCycle === 'yearly'
+            ? 'active_yearly'
+            : 'active_monthly';
+      } else {
+        lifecycleState = 'no_paid_license';
+      }
     }
   }
 
+  // Accounts without an active paid license (or with an unactivated/unpaid pending row) fall back to their
+  // server-tracked 14-day free trial if still active — NEVER resetting an expired trial.
   if (lifecycleState === 'no_paid_license' || (lifecycleState === 'pending_activation' && trialActive)) {
     startsAt = trialStart;
     expiresAt = trialEnd;
@@ -502,39 +923,45 @@ export function evaluateAccountLicenseState(params: {
       lifecycleState = 'trial';
       plan = 'trial';
       billingCycle = 'trial';
+      approved = true;
     }
   }
 
   const entitlements = computeEntitlements(lifecycleState, plan);
-  return signLicenseSnapshot({
-    serverTime: now.toISOString(),
-    userId: auth.userId,
-    email: auth.email,
-    licenseId: licRow?.id ? String(licRow.id) : null,
-    licenseKeyMasked: (licRow?.license_key_hint ? String(licRow.license_key_hint) : null) || maskLicenseKey(licRow?.license_key),
-    lifecycleState,
-    plan,
-    billingCycle,
-    priceInr,
-    startsAt,
-    expiresAt,
-    trialStart,
-    trialEnd,
-    trialActive,
-    isDeveloper: false,
-    workspaceCount,
-    entitlements,
-    beacon: {
-      status:
-        lifecycleState === 'active_monthly' ||
-        lifecycleState === 'active_yearly' ||
-        lifecycleState === 'active_lifetime'
-          ? 'authorized'
-          : 'not_applicable',
-      maxDevices: entitlements.maxDevices,
-      activeDevices: []
-    }
-  });
+  return signLicenseSnapshot(
+    {
+      serverTime: now.toISOString(),
+      userId: auth.userId,
+      email: auth.email,
+      licenseId: effectiveLicRow?.id ? String(effectiveLicRow.id) : null,
+      licenseKeyMasked:
+        (effectiveLicRow?.license_key_hint ? String(effectiveLicRow.license_key_hint) : null) ||
+        maskLicenseKey(effectiveLicRow?.license_key),
+      lifecycleState,
+      plan,
+      billingCycle,
+      priceInr,
+      startsAt,
+      expiresAt,
+      trialStart,
+      trialEnd,
+      trialActive,
+      isDeveloper: false,
+      workspaceCount,
+      entitlements,
+      beacon: {
+        status:
+          lifecycleState === 'active_monthly' ||
+          lifecycleState === 'active_yearly' ||
+          lifecycleState === 'active_lifetime'
+            ? 'authorized'
+            : 'not_applicable',
+        maxDevices: entitlements.maxDevices,
+        activeDevices: []
+      }
+    },
+    { paymentVerified, approved }
+  );
 }
 
 /**
@@ -624,12 +1051,56 @@ async function buildFallbackStatusSnapshot(auth: AuthContext): Promise<AccountLi
   }
 
   const workspaceCount = Array.isArray(compRes.data) ? compRes.data.length : 0;
+  const now = new Date();
+
+  // Persist server-side 14-day trial window once if missing (anchored to account creation/server time; NEVER reset)
+  if (!isServerDeveloperAccount(auth, profile, pickPrimaryLicenseRow(licenseRows, auth, now.getTime()))) {
+    if (!profile?.trial_start || !profile?.trial_end) {
+      const anchoredStart = profile?.trial_start || profile?.created_at || auth.createdAt || now.toISOString();
+      const anchoredStartMs = Date.parse(anchoredStart);
+      const anchoredEnd =
+        profile?.trial_end ||
+        new Date((Number.isNaN(anchoredStartMs) ? now.getTime() : anchoredStartMs) + 14 * 24 * 60 * 60 * 1000).toISOString();
+
+      try {
+        if (profile?.id) {
+          await db
+            .from('profiles')
+            .update({
+              trial_start: anchoredStart,
+              trial_end: anchoredEnd
+            })
+            .eq('id', profile.id)
+            .is('trial_end', null);
+        } else {
+          await db.from('profiles').upsert(
+            {
+              id: auth.userId,
+              trial_start: anchoredStart,
+              trial_end: anchoredEnd,
+              license_type: 'evaluation',
+              license_status: 'active'
+            },
+            { onConflict: 'id', ignoreDuplicates: true }
+          );
+        }
+        profile = {
+          ...(profile || { id: auth.userId }),
+          trial_start: anchoredStart,
+          trial_end: anchoredEnd
+        };
+      } catch {
+        // Non-fatal if profile table lacks write permission on fallback; evaluator still anchors to auth.createdAt
+      }
+    }
+  }
 
   return evaluateAccountLicenseState({
     auth,
     profile,
     licenseRows,
-    workspaceCount
+    workspaceCount,
+    now
   });
 }
 
@@ -769,42 +1240,25 @@ export async function handleLicenseActivate(req: ApiRequest, res: ApiResponse): 
       return;
     }
 
-    const statusStr = String(lic.status || lic.license_status || '').toLowerCase();
-    if (statusStr === 'revoked') {
-      sendJson(res, 400, { success: false, code: 'LICENSE_REVOKED', error: 'This license key has been revoked.' });
+    const authCheck = validateLicenseRecordAuthorization(lic, auth, Date.now(), {
+      allowUnownedEmailMatch: true
+    });
+    if (!authCheck.authorizedForActivation) {
+      const statusCode =
+        authCheck.code === 'OWNED_BY_ANOTHER_ACCOUNT' || authCheck.code === 'EMAIL_MISMATCH'
+          ? 403
+          : authCheck.code === 'PAYMENT_UNVERIFIED' || authCheck.code === 'LICENSE_UNAPPROVED'
+          ? 402
+          : 400;
+      sendJson(res, statusCode, {
+        success: false,
+        code: authCheck.code || 'ACTIVATION_REJECTED',
+        error: authCheck.error || 'This license key cannot be activated.'
+      });
       return;
     }
-    if (statusStr === 'cancelled') {
-      sendJson(res, 400, { success: false, code: 'LICENSE_CANCELLED', error: 'This license subscription has been cancelled.' });
-      return;
-    }
+
     const billingStr = String(lic.billing_cycle || lic.billing_period || 'monthly').toLowerCase();
-    if (
-      statusStr === 'expired' ||
-      (billingStr !== 'lifetime' && lic.expires_at && Date.now() >= Date.parse(lic.expires_at))
-    ) {
-      sendJson(res, 400, { success: false, code: 'LICENSE_EXPIRED', error: 'This license key has expired.' });
-      return;
-    }
-
-    if (lic.user_id && lic.user_id !== auth.userId) {
-      sendJson(res, 403, {
-        success: false,
-        code: 'OWNED_BY_ANOTHER_ACCOUNT',
-        error: 'This license key is already linked to another ZenterPrime account.'
-      });
-      return;
-    }
-
-    if (lic.email && String(lic.email).trim().toLowerCase() !== auth.email) {
-      sendJson(res, 403, {
-        success: false,
-        code: 'EMAIL_MISMATCH',
-        error: 'This license key is issued to a different email address. Sign in with the purchasing account email.'
-      });
-      return;
-    }
-
     const plan = normalizePlanId(lic.plan || lic.license_type || 'standard') === 'professional' ? 'professional' : 'standard';
     const billing: BillingCycle =
       billingStr === 'yearly' || billingStr === 'annual' ? 'yearly' : billingStr === 'lifetime' ? 'lifetime' : 'monthly';
@@ -1305,9 +1759,7 @@ export async function handleLicenseKeyLookup(req: ApiRequest, res: ApiResponse):
       // Search inside public.licenses ONLY for the entered license key hash
       const { data: hashRows, error: dbErr } = await serviceClient
         .from('licenses')
-        .select(
-          'id, user_id, owner_user_id, owner_email, business_name, plan, edition, billing_period, status, license_status, license_key_hint, license_key_hash, activated_at, expires_at, z_pin_hash'
-        )
+        .select('*')
         .in('license_key_hash', allHashes)
         .limit(10);
 
@@ -1323,9 +1775,7 @@ export async function handleLicenseKeyLookup(req: ApiRequest, res: ApiResponse):
       if (candidateRows.length === 0 && /^[A-Z0-9]$/.test(firstChar) && /^[A-Z0-9]$/.test(lastChar)) {
         const { data: hintRows } = await serviceClient
           .from('licenses')
-          .select(
-            'id, user_id, owner_user_id, owner_email, business_name, plan, edition, billing_period, status, license_status, license_key_hint, license_key_hash, activated_at, expires_at, z_pin_hash'
-          )
+          .select('*')
           .ilike('license_key_hint', `${firstChar}%${lastChar}`)
           .limit(25);
         if (Array.isArray(hintRows)) {
@@ -1371,6 +1821,10 @@ export async function handleLicenseKeyLookup(req: ApiRequest, res: ApiResponse):
           plan: rpcData.license.plan,
           billing_period: rpcData.license.billing_period,
           status: rpcData.license.status,
+          payment_status: rpcData.license.payment_status,
+          approval_status: rpcData.license.approval_status,
+          is_paid: rpcData.license.is_paid,
+          is_approved: rpcData.license.is_approved,
           expires_at: rpcData.license.expires_at,
           has_z_pin: Boolean(rpcData.license.has_z_pin)
         };
@@ -1388,32 +1842,17 @@ export async function handleLicenseKeyLookup(req: ApiRequest, res: ApiResponse):
     }
 
     const rawStatus = String(matchedRow.status || matchedRow.license_status || '').trim().toLowerCase();
-    if (rawStatus === 'revoked') {
-      sendJson(res, 400, {
+    const rawBilling = String(matchedRow.billing_period || matchedRow.billing_cycle || 'monthly').trim().toLowerCase();
+    const lookupAuthCheck = validateLicenseRecordAuthorization(matchedRow, null, Date.now(), {
+      allowUnownedEmailMatch: true
+    });
+    if (!lookupAuthCheck.authorizedForActivation) {
+      const statusCode =
+        lookupAuthCheck.code === 'PAYMENT_UNVERIFIED' || lookupAuthCheck.code === 'LICENSE_UNAPPROVED' ? 402 : 400;
+      sendJson(res, statusCode, {
         success: false,
-        code: 'LICENSE_REVOKED',
-        error: 'This license key has been revoked and cannot be used.'
-      });
-      return;
-    }
-    if (rawStatus === 'cancelled') {
-      sendJson(res, 400, {
-        success: false,
-        code: 'LICENSE_CANCELLED',
-        error: 'This license subscription has been cancelled.'
-      });
-      return;
-    }
-
-    const rawBilling = String(matchedRow.billing_period || 'monthly').trim().toLowerCase();
-    if (
-      rawStatus === 'expired' ||
-      (rawBilling !== 'lifetime' && matchedRow.expires_at && Date.now() >= Date.parse(matchedRow.expires_at))
-    ) {
-      sendJson(res, 400, {
-        success: false,
-        code: 'LICENSE_EXPIRED',
-        error: 'This license key has expired. Please renew your plan to continue.'
+        code: lookupAuthCheck.code || 'LICENSE_INVALID',
+        error: lookupAuthCheck.error || 'This license key is not valid for activation.'
       });
       return;
     }
@@ -1718,12 +2157,10 @@ export async function handleLicenseVerifyZPinLogin(req: ApiRequest, res: ApiResp
       return;
     }
 
-    // Service-role path: verify license hash & Z-PIN before creating/updating account password
+    // Service-role path: verify license hash, payment/approval status & Z-PIN before creating/updating account password
     const { data: lic, error: licErr } = await serviceClient
       .from('licenses')
-      .select(
-        'id, user_id, owner_user_id, owner_email, plan, edition, billing_period, status, license_status, license_key_hash, activated_at, expires_at, z_pin_hash'
-      )
+      .select('*')
       .eq('id', challenge.licenseId)
       .maybeSingle();
 
@@ -1738,8 +2175,21 @@ export async function handleLicenseVerifyZPinLogin(req: ApiRequest, res: ApiResp
       return;
     }
 
-    if (lic.owner_email && String(lic.owner_email).trim().toLowerCase() !== email) {
-      sendJson(res, 403, { success: false, error: 'This license is bound to a different email address.' });
+    const zpinLicCheck = validateLicenseRecordAuthorization(lic, { email }, Date.now(), {
+      allowUnownedEmailMatch: true
+    });
+    if (!zpinLicCheck.authorizedForActivation) {
+      const statusCode =
+        zpinLicCheck.code === 'EMAIL_MISMATCH' || zpinLicCheck.code === 'OWNED_BY_ANOTHER_ACCOUNT'
+          ? 403
+          : zpinLicCheck.code === 'PAYMENT_UNVERIFIED' || zpinLicCheck.code === 'LICENSE_UNAPPROVED'
+          ? 402
+          : 400;
+      sendJson(res, statusCode, {
+        success: false,
+        code: zpinLicCheck.code || 'LICENSE_INVALID',
+        error: zpinLicCheck.error || 'This license cannot be activated.'
+      });
       return;
     }
 
@@ -2244,32 +2694,10 @@ export async function handleLaunchLockStatus(req: ApiRequest, res: ApiResponse):
     });
   } catch (err: any) {
     console.error('[API /launch-lock/status] Error:', err);
-    const isDeveloper = isServerDeveloperAccount(auth);
-    const nowMs = Date.now();
-    sendJson(res, 200, {
-      success: true,
-      isDeveloper,
-      timeSource: 'server_clock',
-      serverNow: new Date(nowMs).toISOString(),
-      unlockAt: LAUNCH_UNLOCK_AT_IST,
-      isLocked: isDeveloper ? false : nowMs < LAUNCH_UNLOCK_AT_MS,
-      remainingMs: isDeveloper ? 0 : Math.max(0, LAUNCH_UNLOCK_AT_MS - nowMs),
-      account: {
-        userId: auth.userId,
-        email: auth.email
-      },
-      license: {
-        id: null,
-        email: auth.email,
-        businessName: null,
-        plan: isDeveloper ? 'professional' : 'standard',
-        billingPeriod: isDeveloper ? 'lifetime' : 'monthly',
-        status: 'active',
-        activatedAt: auth.createdAt,
-        expiresAt: null,
-        createdAt: auth.createdAt,
-        plainLicenseKey: null
-      }
+    sendJson(res, 500, {
+      success: false,
+      code: 'LAUNCH_LOCK_VERIFICATION_FAILED',
+      error: 'Unable to verify account license and launch lock status. Please retry.'
     });
   }
 }

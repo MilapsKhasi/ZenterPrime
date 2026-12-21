@@ -17,6 +17,13 @@ interface VerificationModalState {
   onCancel?: () => void;
 }
 
+interface StoredZPinHashRecord {
+  algorithm: 'PBKDF2-SHA256';
+  iterations: number;
+  salt: string;
+  hash: string;
+}
+
 interface SecurityDemoContextType {
   investigationMode: boolean;
   setInvestigationMode: (active: boolean) => void;
@@ -24,12 +31,13 @@ interface SecurityDemoContextType {
   setTrustedDevice: (trusted: boolean) => void;
   isForeignAccount: boolean;
   setIsForeignAccount: (isForeign: boolean) => void;
-  demoZPin: string;
-  setDemoZPin: (pin: string) => void;
+  hasConfiguredZPin: boolean;
+  setDemoZPin: (pin: string) => Promise<{ success: boolean; error?: string }>;
   currentAccountEmail: string;
   setCurrentAccountEmail: (email: string) => void;
-  updateAccountZPin: (newPin: string, accountEmail?: string) => { success: boolean; error?: string };
-  getAccountZPin: (accountEmail?: string) => string;
+  updateAccountZPin: (newPin: string, accountEmail?: string) => Promise<{ success: boolean; error?: string }>;
+  hasAccountZPin: (accountEmail?: string) => boolean;
+  verifyAccountZPin: (pin: string, accountEmail?: string) => Promise<{ verified: boolean; configured: boolean; migrated?: boolean }>;
   isVerificationRequired: boolean;
   verifyAction: (actionName: string, onExecute: () => void | Promise<void>, onCancel?: () => void) => void;
   resetInvestigationDemo: () => void;
@@ -39,6 +47,131 @@ interface SecurityDemoContextType {
 }
 
 const WEAK_PINS = ['1234', '0000', '1111', '1212', '2580', '4321'];
+const ZPIN_HASH_ALGORITHM = 'PBKDF2-SHA256' as const;
+const ZPIN_PBKDF2_ITERATIONS = 310_000;
+const ZPIN_SALT_BYTE_LENGTH = 16;
+const ZPIN_HASH_BIT_LENGTH = 256;
+
+const bytesToBase64 = (bytes: Uint8Array): string => {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+};
+
+const base64ToBytes = (b64: string): Uint8Array | null => {
+  try {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+};
+
+const constantTimeEqualBytes = (a: Uint8Array, b: Uint8Array): boolean => {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+};
+
+const constantTimeEqualStrings = (a: string, b: string): boolean => {
+  const encoder = new TextEncoder();
+  return constantTimeEqualBytes(encoder.encode(a), encoder.encode(b));
+};
+
+const derivePbkdf2Sha256 = async (
+  pin: string,
+  salt: Uint8Array,
+  iterations: number
+): Promise<Uint8Array> => {
+  if (typeof crypto === 'undefined' || !crypto.subtle) {
+    throw new Error('Web Crypto PBKDF2 is unavailable in this environment.');
+  }
+  const encoder = new TextEncoder();
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(pin),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const saltBuffer = new Uint8Array(salt).buffer as ArrayBuffer;
+  const derivedBits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: saltBuffer,
+      iterations,
+      hash: 'SHA-256'
+    },
+    keyMaterial,
+    ZPIN_HASH_BIT_LENGTH
+  );
+  return new Uint8Array(derivedBits);
+};
+
+const hashZPin = async (pin: string): Promise<StoredZPinHashRecord> => {
+  if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function' || !crypto.subtle) {
+    throw new Error('Secure cryptographic hashing is unavailable in this environment.');
+  }
+  const salt = new Uint8Array(ZPIN_SALT_BYTE_LENGTH);
+  crypto.getRandomValues(salt);
+  const derived = await derivePbkdf2Sha256(pin, salt, ZPIN_PBKDF2_ITERATIONS);
+  return {
+    algorithm: ZPIN_HASH_ALGORITHM,
+    iterations: ZPIN_PBKDF2_ITERATIONS,
+    salt: bytesToBase64(salt),
+    hash: bytesToBase64(derived)
+  };
+};
+
+const parseStoredZPinHashRecord = (raw: string | null): StoredZPinHashRecord | null => {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.algorithm === ZPIN_HASH_ALGORITHM &&
+      typeof parsed.iterations === 'number' &&
+      Number.isInteger(parsed.iterations) &&
+      parsed.iterations >= 100_000 &&
+      typeof parsed.salt === 'string' &&
+      parsed.salt.length > 0 &&
+      typeof parsed.hash === 'string' &&
+      parsed.hash.length > 0
+    ) {
+      const saltBytes = base64ToBytes(parsed.salt);
+      const hashBytes = base64ToBytes(parsed.hash);
+      if (saltBytes && saltBytes.length >= ZPIN_SALT_BYTE_LENGTH && hashBytes && hashBytes.length === ZPIN_HASH_BIT_LENGTH / 8) {
+        return {
+          algorithm: ZPIN_HASH_ALGORITHM,
+          iterations: parsed.iterations,
+          salt: parsed.salt,
+          hash: parsed.hash
+        };
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
+
+const verifyZPinAgainstRecord = async (candidatePin: string, record: StoredZPinHashRecord): Promise<boolean> => {
+  const saltBytes = base64ToBytes(record.salt);
+  const expectedHashBytes = base64ToBytes(record.hash);
+  if (!saltBytes || !expectedHashBytes) return false;
+  const derived = await derivePbkdf2Sha256(candidatePin, saltBytes, record.iterations);
+  return constantTimeEqualBytes(derived, expectedHashBytes);
+};
 
 const getBrowserName = (): string => {
   if (typeof navigator === 'undefined') return 'Unknown Browser';
@@ -88,8 +221,14 @@ export const SecurityDemoProvider: React.FC<{ children: ReactNode }> = ({ childr
 
   const [currentUserId, setCurrentUserId] = useState<string>('');
 
-  const [demoZPin, setDemoZPinState] = useState<string>(() => {
-    return localStorage.getItem('zenter_demo_zpin') || '9876';
+  const [hasConfiguredZPin, setHasConfiguredZPin] = useState<boolean>(() => {
+    const email = (localStorage.getItem('zenter_current_account_email') || '').toLowerCase().trim();
+    const hashKey = email ? `zenter_account_zpin_hash_${email}` : 'zenter_demo_zpin_hash';
+    const legacyKey = email ? `zenter_account_zpin_${email}` : 'zenter_demo_zpin';
+    return Boolean(
+      parseStoredZPinHashRecord(localStorage.getItem(hashKey)) ||
+      (localStorage.getItem(legacyKey) || '').trim().length > 0
+    );
   });
 
   const [isBannerDismissed, setIsBannerDismissed] = useState<boolean>(() => {
@@ -111,6 +250,7 @@ export const SecurityDemoProvider: React.FC<{ children: ReactNode }> = ({ childr
   const [pinInput, setPinInput] = useState<string>('');
   const [pinError, setPinError] = useState<string>('');
   const [failedAttempts, setFailedAttempts] = useState<number>(0);
+  const [isVerifyingPin, setIsVerifyingPin] = useState<boolean>(false);
 
   const { isDeviceVerified } = useDeviceVerification();
 
@@ -218,42 +358,126 @@ export const SecurityDemoProvider: React.FC<{ children: ReactNode }> = ({ childr
     localStorage.setItem('zenter_is_foreign_account', isForeign ? 'true' : 'false');
   };
 
-  const setDemoZPin = (pin: string) => {
-    setDemoZPinState(pin);
-    localStorage.setItem('zenter_demo_zpin', pin);
-    if (currentAccountEmail) {
-      localStorage.setItem(`zenter_account_zpin_${currentAccountEmail.toLowerCase().trim()}`, pin);
-    }
+  const getAccountZPinHashKey = (accountEmail?: string) => {
+    const emailToUse = (accountEmail || currentAccountEmail || '').toLowerCase().trim();
+    return emailToUse ? `zenter_account_zpin_hash_${emailToUse}` : 'zenter_demo_zpin_hash';
   };
 
-  const getAccountZPinKey = (accountEmail?: string) => {
+  const getLegacyAccountZPinKey = (accountEmail?: string) => {
     const emailToUse = (accountEmail || currentAccountEmail || '').toLowerCase().trim();
     return emailToUse ? `zenter_account_zpin_${emailToUse}` : 'zenter_demo_zpin';
   };
 
-  const getAccountZPin = (accountEmail?: string): string => {
-    const emailToUse = (accountEmail || currentAccountEmail || '').toLowerCase().trim();
-    const key = getAccountZPinKey(emailToUse);
-    const stored = localStorage.getItem(key);
-    if (stored) return stored;
-    if (emailToUse) return '9876';
-    return localStorage.getItem('zenter_demo_zpin') || '9876';
+  const readStoredZPinHash = (accountEmail?: string): StoredZPinHashRecord | null => {
+    const hashKey = getAccountZPinHashKey(accountEmail);
+    const fromHashKey = parseStoredZPinHashRecord(localStorage.getItem(hashKey));
+    if (fromHashKey) return fromHashKey;
+
+    // Also inspect legacy key in case a hash JSON record was placed there
+    const legacyKey = getLegacyAccountZPinKey(accountEmail);
+    return parseStoredZPinHashRecord(localStorage.getItem(legacyKey));
   };
 
-  const updateAccountZPin = (newPin: string, accountEmail?: string): { success: boolean; error?: string } => {
+  const readLegacyPlaintextZPin = (accountEmail?: string): string | null => {
+    const legacyKey = getLegacyAccountZPinKey(accountEmail);
+    const raw = localStorage.getItem(legacyKey);
+    if (!raw) return null;
+    if (parseStoredZPinHashRecord(raw)) return null;
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  };
+
+  const hasAccountZPin = (accountEmail?: string): boolean => {
+    return Boolean(readStoredZPinHash(accountEmail) || readLegacyPlaintextZPin(accountEmail));
+  };
+
+  useEffect(() => {
+    setHasConfiguredZPin(hasAccountZPin(currentAccountEmail));
+  }, [currentAccountEmail]);
+
+  const updateAccountZPin = async (
+    newPin: string,
+    accountEmail?: string
+  ): Promise<{ success: boolean; error?: string }> => {
     const validation = validateZPin(newPin);
     if (!validation.isValid) {
       return { success: false, error: validation.error };
     }
     const cleanPin = newPin.trim();
     const emailToUse = (accountEmail || currentAccountEmail || '').toLowerCase().trim();
-    const key = getAccountZPinKey(emailToUse);
-    localStorage.setItem(key, cleanPin);
-    setDemoZPinState(cleanPin);
-    if (!emailToUse) {
-      localStorage.setItem('zenter_demo_zpin', cleanPin);
+    const hashKey = getAccountZPinHashKey(emailToUse);
+    const legacyKey = getLegacyAccountZPinKey(emailToUse);
+
+    try {
+      const record = await hashZPin(cleanPin);
+      localStorage.setItem(hashKey, JSON.stringify(record));
+      localStorage.removeItem(legacyKey);
+      if (!emailToUse) {
+        localStorage.removeItem('zenter_demo_zpin');
+      }
+      setHasConfiguredZPin(true);
+      return { success: true };
+    } catch (err: any) {
+      return {
+        success: false,
+        error: err?.message || 'Failed to securely hash and save Z-PIN.'
+      };
     }
-    return { success: true };
+  };
+
+  const setDemoZPin = async (pin: string): Promise<{ success: boolean; error?: string }> => {
+    return updateAccountZPin(pin, currentAccountEmail);
+  };
+
+  const verifyAccountZPin = async (
+    candidatePin: string,
+    accountEmail?: string
+  ): Promise<{ verified: boolean; configured: boolean; migrated?: boolean }> => {
+    const cleanInput = candidatePin.trim();
+    if (!cleanInput) {
+      return { verified: false, configured: hasAccountZPin(accountEmail) };
+    }
+
+    const emailToUse = (accountEmail || currentAccountEmail || '').toLowerCase().trim();
+    const hashKey = getAccountZPinHashKey(emailToUse);
+    const legacyKey = getLegacyAccountZPinKey(emailToUse);
+
+    const storedRecord = readStoredZPinHash(emailToUse);
+    if (storedRecord) {
+      try {
+        const matched = await verifyZPinAgainstRecord(cleanInput, storedRecord);
+        if (matched) {
+          // Ensure any leftover legacy plaintext entry is purged
+          localStorage.removeItem(legacyKey);
+        }
+        return { verified: matched, configured: true };
+      } catch {
+        return { verified: false, configured: true };
+      }
+    }
+
+    // Legacy plaintext migration path: verify once, then store salted PBKDF2-SHA256 hash and remove plaintext
+    const legacyPlaintext = readLegacyPlaintextZPin(emailToUse);
+    if (legacyPlaintext !== null) {
+      if (constantTimeEqualStrings(cleanInput, legacyPlaintext)) {
+        try {
+          const migratedRecord = await hashZPin(cleanInput);
+          localStorage.setItem(hashKey, JSON.stringify(migratedRecord));
+          localStorage.removeItem(legacyKey);
+          if (!emailToUse) {
+            localStorage.removeItem('zenter_demo_zpin');
+          }
+          setHasConfiguredZPin(true);
+          return { verified: true, configured: true, migrated: true };
+        } catch {
+          return { verified: false, configured: true };
+        }
+      }
+      return { verified: false, configured: true };
+    }
+
+    // Fail closed when no Z-PIN is configured (no default PIN fallback)
+    return { verified: false, configured: false };
   };
 
   const dismissBanner = () => {
@@ -265,7 +489,7 @@ export const SecurityDemoProvider: React.FC<{ children: ReactNode }> = ({ childr
     setInvestigationModeState(false);
     setTrustedDeviceState(true);
     setIsForeignAccountState(false);
-    setDemoZPinState('9876');
+    setHasConfiguredZPin(false);
     setFailedAttempts(0);
     setIsBannerDismissed(false);
 
@@ -273,14 +497,17 @@ export const SecurityDemoProvider: React.FC<{ children: ReactNode }> = ({ childr
     localStorage.removeItem('zenter_trusted_device');
     localStorage.removeItem('zenter_is_foreign_account');
     localStorage.removeItem('zenter_demo_zpin');
+    localStorage.removeItem('zenter_demo_zpin_hash');
     if (currentAccountEmail) {
-      localStorage.removeItem(`zenter_account_zpin_${currentAccountEmail.toLowerCase().trim()}`);
+      const normalizedEmail = currentAccountEmail.toLowerCase().trim();
+      localStorage.removeItem(`zenter_account_zpin_${normalizedEmail}`);
+      localStorage.removeItem(`zenter_account_zpin_hash_${normalizedEmail}`);
     }
     sessionStorage.removeItem('zenter_investigation_banner_dismissed');
 
     showToast(
       'Investigation Demo Reset',
-      'Investigation Mode and account Z-PIN settings have been restored to defaults.',
+      'Investigation Mode has been reset and stored Z-PIN credentials were cleared.',
       'success'
     );
   };
@@ -325,49 +552,61 @@ export const SecurityDemoProvider: React.FC<{ children: ReactNode }> = ({ childr
   };
 
   // Handle modal submit
-  const handleVerifyPin = (e?: React.FormEvent) => {
+  const handleVerifyPin = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (isVerifyingPin) return;
 
     const cleanInput = pinInput.trim();
-    const storedPin = getAccountZPin(currentAccountEmail);
 
     if (!cleanInput) {
       setPinError('Please enter your Z-PIN.');
       return;
     }
 
-    if (cleanInput === storedPin) {
-      // Correct PIN: execute protected action
-      const callback = modalState.onVerifySuccess;
-      setModalState({ isOpen: false, actionName: '', onVerifySuccess: () => {}, onCancel: undefined });
-      setPinInput('');
-      setPinError('');
-      setFailedAttempts(0);
+    setIsVerifyingPin(true);
+    try {
+      const result = await verifyAccountZPin(cleanInput, currentAccountEmail);
 
-      // Execute original protected action
-      if (callback) {
-        callback();
+      if (!result.configured) {
+        setPinError('No Investigation Mode Z-PIN is configured for this account.');
+        return;
       }
-    } else {
-      // Incorrect PIN:
-      const newAttempts = failedAttempts + 1;
-      setFailedAttempts(newAttempts);
-      const remaining = 3 - newAttempts;
 
-      if (remaining > 0) {
-        setPinError(`Incorrect Z-PIN. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`);
-      } else {
-        // After 3 failures: terminate silently without any toast notification
-        const cancelCallback = modalState.onCancel;
+      if (result.verified) {
+        // Correct PIN: execute protected action
+        const callback = modalState.onVerifySuccess;
         setModalState({ isOpen: false, actionName: '', onVerifySuccess: () => {}, onCancel: undefined });
         setPinInput('');
         setPinError('');
         setFailedAttempts(0);
 
-        if (cancelCallback) {
-          cancelCallback();
+        // Execute original protected action
+        if (callback) {
+          callback();
+        }
+      } else {
+        // Incorrect PIN:
+        const newAttempts = failedAttempts + 1;
+        setFailedAttempts(newAttempts);
+        const remaining = 3 - newAttempts;
+
+        if (remaining > 0) {
+          setPinError(`Incorrect Z-PIN. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`);
+        } else {
+          // After 3 failures: terminate silently without any toast notification
+          const cancelCallback = modalState.onCancel;
+          setModalState({ isOpen: false, actionName: '', onVerifySuccess: () => {}, onCancel: undefined });
+          setPinInput('');
+          setPinError('');
+          setFailedAttempts(0);
+
+          if (cancelCallback) {
+            cancelCallback();
+          }
         }
       }
+    } finally {
+      setIsVerifyingPin(false);
     }
   };
 
@@ -376,6 +615,7 @@ export const SecurityDemoProvider: React.FC<{ children: ReactNode }> = ({ childr
     setModalState({ isOpen: false, actionName: '', onVerifySuccess: () => {}, onCancel: undefined });
     setPinInput('');
     setPinError('');
+    setIsVerifyingPin(false);
     // Terminate silently without any toast notification
     if (cancelCallback) {
       cancelCallback();
@@ -391,12 +631,13 @@ export const SecurityDemoProvider: React.FC<{ children: ReactNode }> = ({ childr
         setTrustedDevice,
         isForeignAccount,
         setIsForeignAccount,
-        demoZPin,
+        hasConfiguredZPin,
         setDemoZPin,
         currentAccountEmail,
         setCurrentAccountEmail,
         updateAccountZPin,
-        getAccountZPin,
+        hasAccountZPin,
+        verifyAccountZPin,
         isVerificationRequired,
         verifyAction,
         resetInvestigationDemo,
@@ -518,9 +759,10 @@ export const SecurityDemoProvider: React.FC<{ children: ReactNode }> = ({ childr
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 rounded-lg bg-primary hover:bg-primary-dark text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer"
+                  disabled={isVerifyingPin}
+                  className="px-4 py-2 rounded-lg bg-primary hover:bg-primary-dark text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer disabled:opacity-50"
                 >
-                  Verify Z-PIN
+                  {isVerifyingPin ? 'Verifying...' : 'Verify Z-PIN'}
                 </button>
               </div>
             </form>
