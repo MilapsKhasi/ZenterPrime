@@ -4,6 +4,7 @@ import { Download, LogOut, ShieldCheck, Check } from 'lucide-react';
 import { supabase, realSupabase, readPersistedSupabaseSession } from '../lib/supabase';
 import { performAppSignOut } from '../lib/deviceAuth';
 import { isDeveloperFlagEnabled } from '../lib/licensing';
+import { useLicense } from '../context/LicenseContext';
 import { applyEditionTheme } from '../utils/themeHelper';
 import { HeaderBrandMark } from './DesktopWindowControls';
 import {
@@ -48,7 +49,7 @@ interface PersistedLaunchState {
   lockData: LaunchLockPayload;
 }
 
-type LaunchPhase = 'counting' | 'cinematic' | 'exiting' | 'unlocked';
+type LaunchPhase = 'checking' | 'counting' | 'cinematic' | 'exiting' | 'unlocked';
 
 const LAUNCH_UNLOCK_AT_IST = '2026-12-31T00:00:00+05:30';
 const LAUNCH_UNLOCK_AT_MS = Date.parse(LAUNCH_UNLOCK_AT_IST);
@@ -141,8 +142,9 @@ function resolveInitialSnapshot(): {
   const userId = String(persistedSession?.user?.id || '');
   const email = String(persistedSession?.user?.email || '').trim().toLowerCase();
 
-  // Restore persisted countdown across reloads, tab switches, or tab reopens.
-  // Never trust locally persisted isDeveloper: true or isLocked: false as authorization.
+  // Restore persisted countdown metadata across reloads while staying in a fail-closed
+  // 'checking' phase until the trusted backend confirms whether this account is a developer
+  // or subject to LaunchLock. Never trust locally persisted isDeveloper: true or isLocked: false.
   const saved = readPersistedLaunchState(userId || null);
   if (saved) {
     const remaining = Math.max(0, saved.targetUnlockMs - Date.now());
@@ -153,32 +155,24 @@ function resolveInitialSnapshot(): {
       remainingMs: remaining
     };
     return {
-      phase: remaining === 0 && LAUNCH_PREVIEW_LAST_10_SECONDS ? 'cinematic' : 'counting',
+      phase: remaining === 0 && LAUNCH_PREVIEW_LAST_10_SECONDS ? 'cinematic' : 'checking',
       lockData: sanitizedLockData,
       targetUnlockMs: saved.targetUnlockMs,
       remainingMs: remaining
     };
   }
 
-  // First render on a fresh login: start countdown immediately without any loading screen
+  // Fresh login: wait for server verification in 'checking' phase so developer accounts
+  // never flash the countdown and unverified sessions never bypass the gate.
   const initialDuration = LAUNCH_PREVIEW_LAST_10_SECONDS
     ? LAUNCH_PREVIEW_DURATION_MS
     : Math.max(0, LAUNCH_UNLOCK_AT_MS - Date.now());
   const targetUnlockMs = Date.now() + initialDuration;
   const initialPayload = createInitialLaunchPayload(userId, email, false, initialDuration);
 
-  if (userId) {
-    writePersistedLaunchState({
-      userId,
-      email,
-      targetUnlockMs,
-      lockData: initialPayload
-    });
-  }
-
   return {
-    phase: initialDuration === 0 ? 'unlocked' : 'counting',
-    lockData: initialPayload,
+    phase: 'checking',
+    lockData: { ...initialPayload, isLocked: true },
     targetUnlockMs,
     remainingMs: initialDuration
   };
@@ -250,6 +244,7 @@ function formatDateDisplay(iso?: string | null, billing?: string | null): string
 
 export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
   const navigate = useNavigate();
+  const { snapshot: verifiedLicenseSnapshot, isLicenseResolved } = useLicense();
   const initialSnapshotRef = useRef<ReturnType<typeof resolveInitialSnapshot> | null>(null);
   if (!initialSnapshotRef.current) {
     initialSnapshotRef.current = resolveInitialSnapshot();
@@ -371,7 +366,7 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
 
       setLockData(enrichedPayload);
       setLiveRemainingMs(syncedRemaining);
-      if (syncedRemaining > 0 && !cinematicStartedRef.current) {
+      if (!cinematicStartedRef.current) {
         setLaunchPhase('counting');
       }
 
@@ -531,10 +526,31 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
     [applyResolvedStatus]
   );
 
-  // Silent background sync on mount (never flashes a loading overlay)
+  // Verify launch-lock & developer status with the trusted backend on mount
   useEffect(() => {
     void fetchLaunchStatus(false);
   }, [fetchLaunchStatus]);
+
+  // If LicenseContext holds a cryptographically verified (ES256 v2.) developer entitlement token
+  // signed by the backend (e.g. offline desktop launch or after /api/license/status), unlock cleanly.
+  useEffect(() => {
+    if (
+      isLicenseResolved &&
+      verifiedLicenseSnapshot &&
+      verifiedLicenseSnapshot.isDeveloper &&
+      verifiedLicenseSnapshot.entitlementToken?.startsWith('v2.')
+    ) {
+      applyResolvedStatus(
+        createInitialLaunchPayload(
+          verifiedLicenseSnapshot.userId,
+          verifiedLicenseSnapshot.email,
+          true,
+          0
+        ),
+        false
+      );
+    }
+  }, [isLicenseResolved, verifiedLicenseSnapshot, applyResolvedStatus]);
 
   // Wall-clock precision countdown: stays completely continuous across tab switches, reloads, and reopens
   useEffect(() => {
@@ -588,6 +604,20 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
   // Developer accounts or unlocked production state bypass cleanly
   if (launchPhase === 'unlocked' || lockData.isDeveloper) {
     return <>{children}</>;
+  }
+
+  // Fail-closed verification state while awaiting backend launch-lock / developer verdict
+  if (launchPhase === 'checking') {
+    return (
+      <div className="min-h-screen w-full bg-[#F7F8FC] dark:bg-slate-950 flex items-center justify-center p-6">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <div className="animate-spin rounded-full h-7 w-7 border-b-2 border-primary" />
+          <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+            Verifying account access...
+          </p>
+        </div>
+      </div>
+    );
   }
 
   // Cinematic 5-Act Launch Sequence when countdown hits 00:

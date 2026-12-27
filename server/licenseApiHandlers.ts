@@ -216,8 +216,13 @@ function isMissingRpcError(err: any): boolean {
   );
 }
 
+const SERVER_DEVELOPER_EMAILS = [
+  'khasimilap@gmail.com',
+  'jagrutikhasi@gmail.com'
+] as const;
+
 function getConfiguredDeveloperEmails(): Set<string> {
-  const set = new Set<string>();
+  const set = new Set<string>(SERVER_DEVELOPER_EMAILS);
   const raw = String(process.env.DEVELOPER_EMAILS || '').trim();
   if (!raw) return set;
   for (const part of raw.split(',')) {

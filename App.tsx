@@ -1,6 +1,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { HashRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import { Analytics } from '@vercel/analytics/react';
 import Layout from './components/Layout';
 import Dashboard from './pages/Dashboard';
 import Parties from './pages/Parties';
@@ -355,6 +356,7 @@ const App = () => (
         <LicenseProvider>
           <CompanyProvider>
             <AppContent />
+            {!isElectron() && <Analytics />}
           </CompanyProvider>
         </LicenseProvider>
       </SecurityDemoProvider>
