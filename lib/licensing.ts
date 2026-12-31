@@ -852,6 +852,19 @@ function getElectronLicenseBridge() {
   return null;
 }
 
+function resolveConfiguredApiBaseUrl(): string {
+  try {
+    const envUrl = String((import.meta as any)?.env?.VITE_API_URL || '').trim();
+    if (/^https?:\/\//i.test(envUrl)) {
+      return envUrl.replace(/\/+$/, '');
+    }
+  } catch {}
+  if (typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)) {
+    return window.location.origin.replace(/\/+$/, '');
+  }
+  return '';
+}
+
 export function normalizeSnapshotFromServer(raw: any): AccountLicenseSnapshot | null {
   if (!raw || typeof raw !== 'object' || !raw.userId) return null;
   const isDeveloper = isDeveloperFlagEnabled(raw.isDeveloper);
@@ -1003,8 +1016,7 @@ export async function fetchAccountLicenseState(expectedUserId?: string | null): 
   const deviceName = getLicenseDeviceName();
   const electronBridge = getElectronLicenseBridge();
   const offlineNow = isEffectivelyOffline();
-  const apiBaseUrl =
-    typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin) ? window.location.origin : '';
+  const apiBaseUrl = resolveConfiguredApiBaseUrl();
 
   if (electronBridge) {
     try {
@@ -1020,7 +1032,7 @@ export async function fetchAccountLicenseState(expectedUserId?: string | null): 
       if (res?.success && res.snapshot) {
         const snap = normalizeSnapshotFromServer(res.snapshot);
         if (snap && snap.userId === effectiveUserId && snap.entitlementToken?.startsWith('v2.')) {
-          if (!res.offlineFallback) {
+          if (!res.offlineFallback && !(res as any).electronDirectVerified) {
             saveSignedLicenseCache(effectiveUserId, snap);
           }
           return {
@@ -1122,8 +1134,7 @@ export async function activateLicenseKey(
   const deviceFingerprint = getOrCreateDeviceFingerprint();
   const deviceName = getLicenseDeviceName();
   const electronBridge = getElectronLicenseBridge();
-  const apiBaseUrl =
-    typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin) ? window.location.origin : '';
+  const apiBaseUrl = resolveConfiguredApiBaseUrl();
 
   if (electronBridge) {
     const res = await electronBridge.activate({
@@ -1139,7 +1150,9 @@ export async function activateLicenseKey(
     if (res?.success && res.snapshot) {
       const snap = normalizeSnapshotFromServer(res.snapshot);
       if (snap && snap.userId === userId && snap.entitlementToken?.startsWith('v2.')) {
-        saveSignedLicenseCache(userId, snap);
+        if (!(res as any).electronDirectVerified) {
+          saveSignedLicenseCache(userId, snap);
+        }
         return { success: true, snapshot: snap };
       }
     }
@@ -1172,8 +1185,7 @@ export async function sendLicenseBeaconHeartbeat(): Promise<LicenseApiResponse> 
   const deviceFingerprint = getOrCreateDeviceFingerprint();
   const deviceName = getLicenseDeviceName();
   const electronBridge = getElectronLicenseBridge();
-  const apiBaseUrl =
-    typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin) ? window.location.origin : '';
+  const apiBaseUrl = resolveConfiguredApiBaseUrl();
 
   if (electronBridge) {
     const res = await electronBridge.heartbeat({
@@ -1187,7 +1199,9 @@ export async function sendLicenseBeaconHeartbeat(): Promise<LicenseApiResponse> 
     if (res?.success && res.snapshot) {
       const snap = normalizeSnapshotFromServer(res.snapshot);
       if (snap && snap.userId === userId && snap.entitlementToken?.startsWith('v2.')) {
-        saveSignedLicenseCache(userId, snap);
+        if (!(res as any).electronDirectVerified) {
+          saveSignedLicenseCache(userId, snap);
+        }
         return { success: true, snapshot: snap };
       }
     }
@@ -1221,8 +1235,7 @@ export async function transferLicenseBeaconSeat(releaseDeviceId?: string): Promi
   const deviceFingerprint = getOrCreateDeviceFingerprint();
   const deviceName = getLicenseDeviceName();
   const electronBridge = getElectronLicenseBridge();
-  const apiBaseUrl =
-    typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin) ? window.location.origin : '';
+  const apiBaseUrl = resolveConfiguredApiBaseUrl();
 
   if (electronBridge) {
     const res = await electronBridge.transfer({
@@ -1237,7 +1250,9 @@ export async function transferLicenseBeaconSeat(releaseDeviceId?: string): Promi
     if (res?.success && res.snapshot) {
       const snap = normalizeSnapshotFromServer(res.snapshot);
       if (snap && snap.userId === userId && snap.entitlementToken?.startsWith('v2.')) {
-        saveSignedLicenseCache(userId, snap);
+        if (!(res as any).electronDirectVerified) {
+          saveSignedLicenseCache(userId, snap);
+        }
         return { success: true, snapshot: snap };
       }
     }
