@@ -26,6 +26,8 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ isAppReady, onComple
   isAppReadyRef.current = isAppReady;
 
   const hasCompletedRef = useRef(false);
+  const onCompleteRef = useRef(onComplete);
+  onCompleteRef.current = onComplete;
 
   // Sync saved dark/light theme immediately on boot so t=0.0s matches user preference
   useEffect(() => {
@@ -61,9 +63,13 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ isAppReady, onComple
   // Begin dissolve once both minimum choreography and real app readiness are complete
   useEffect(() => {
     if (!minTimeReached || !isAppReady || isExiting) return;
-
     setShowLoader(false);
     setIsExiting(true);
+  }, [minTimeReached, isAppReady, isExiting]);
+
+  // Complete dissolve in a separate effect so setting isExiting never cancels the finish timer
+  useEffect(() => {
+    if (!isExiting) return;
 
     const exitDurationMs = isFirstVisit ? 300 : 250;
     const finishTimer = window.setTimeout(() => {
@@ -72,13 +78,13 @@ export const SplashScreen: React.FC<SplashScreenProps> = ({ isAppReady, onComple
       try {
         localStorage.setItem(SPLASH_SEEN_KEY, '1');
       } catch {}
-      onComplete();
+      onCompleteRef.current();
     }, exitDurationMs);
 
     return () => {
       window.clearTimeout(finishTimer);
     };
-  }, [minTimeReached, isAppReady, isExiting, isFirstVisit, onComplete]);
+  }, [isExiting, isFirstVisit]);
 
   return (
     <div

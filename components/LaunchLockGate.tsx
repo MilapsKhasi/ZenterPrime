@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import { Download, LogOut, ShieldCheck, Check } from 'lucide-react';
 import { supabase, realSupabase, readPersistedSupabaseSession } from '../lib/supabase';
 import { performAppSignOut } from '../lib/deviceAuth';
@@ -155,7 +154,7 @@ function resolveInitialSnapshot(): {
       remainingMs: remaining
     };
     return {
-      phase: remaining === 0 && LAUNCH_PREVIEW_LAST_10_SECONDS ? 'cinematic' : 'checking',
+      phase: 'checking',
       lockData: sanitizedLockData,
       targetUnlockMs: saved.targetUnlockMs,
       remainingMs: remaining
@@ -243,7 +242,6 @@ function formatDateDisplay(iso?: string | null, billing?: string | null): string
 }
 
 export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
-  const navigate = useNavigate();
   const { snapshot: verifiedLicenseSnapshot, isLicenseResolved } = useLicense();
   const initialSnapshotRef = useRef<ReturnType<typeof resolveInitialSnapshot> | null>(null);
   if (!initialSnapshotRef.current) {
@@ -270,14 +268,13 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
       setLaunchPhase('exiting');
     }, CINEMATIC_FADE_OUT_AT_MS);
 
-    const loginNavTimer = window.setTimeout(() => {
+    const unlockTimer = window.setTimeout(() => {
       clearPersistedLaunchState();
-      applyEditionTheme('standard');
-      navigate('/login', { replace: true });
+      setLaunchPhase('unlocked');
     }, CINEMATIC_NAVIGATE_LOGIN_AT_MS);
 
-    cinematicTimersRef.current.push(fadeTimer, loginNavTimer);
-  }, [navigate]);
+    cinematicTimersRef.current.push(fadeTimer, unlockTimer);
+  }, []);
 
   // Sync app-wide primary theme to Standard (#4338ca), Professional (#2563eb), or Developer (#1946ba)
   useEffect(() => {
@@ -333,12 +330,8 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
 
       if (!nextPayload.isLocked) {
         setLockData(nextPayload);
-        if (isZeroRecheck) {
-          startCinematicLaunchSequence();
-        } else {
-          clearPersistedLaunchState();
-          setLaunchPhase('unlocked');
-        }
+        clearPersistedLaunchState();
+        setLaunchPhase('unlocked');
         return;
       }
 
@@ -379,11 +372,12 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
         });
       }
 
-      if (syncedRemaining === 0 && !cinematicStartedRef.current) {
-        startCinematicLaunchSequence();
+      if (syncedRemaining === 0 && !isZeroRecheck && !LAUNCH_PREVIEW_LAST_10_SECONDS) {
+        clearPersistedLaunchState();
+        setLaunchPhase('unlocked');
       }
     },
-    [startCinematicLaunchSequence]
+    []
   );
 
   const fetchLaunchStatus = useCallback(
@@ -476,7 +470,7 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
 
         let serverNowIso = new Date().toISOString();
         let serverRemaining = isDevFallback ? 0 : Math.max(0, LAUNCH_UNLOCK_AT_MS - Date.now());
-        let isLocked = !isDevFallback;
+        let isLocked = isDevFallback ? false : serverRemaining > 0;
 
         if (!isDevFallback) {
           try {
@@ -490,7 +484,7 @@ export const LaunchLockGate: React.FC<LaunchLockGateProps> = ({ children }) => {
               }
             }
           } catch {
-            // Keep fail-closed fallback (isLocked remains true)
+            // Keep time-derived lock state when clock RPC is unavailable
           }
         }
 

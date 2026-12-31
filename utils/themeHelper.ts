@@ -113,18 +113,22 @@ export const applyEditionTheme = (
   root.style.setProperty('--accent-subtle', palette.accentSubtle);
   root.style.setProperty('--brand-gradient', palette.brandGradient);
 
-  // Sync browser theme-color meta tag & favicon fill
+  // Sync browser theme-color meta tag while preserving static crawlable favicons
   const metaTheme = document.querySelector('meta[name="theme-color"]');
   if (metaTheme) {
     metaTheme.setAttribute('content', palette.primary);
   }
-  const favicon = document.querySelector('link[rel="icon"]');
-  if (favicon) {
-    const encodedColor = encodeURIComponent(palette.primary);
-    favicon.setAttribute(
-      'href',
-      `data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 rx=%2215%22 fill=%22${encodedColor}%22/><text x=%2250%%22 y=%2252%%22 text-anchor=%22middle%22 dominant-baseline=%22middle%22 fill=%22%23ffffff%22 style=%22font-size:52px;font-weight:800;font-family:sans-serif%22>Z</text></svg>`
-    );
+  const svgFavicon = document.querySelector('link[rel="icon"][type="image/svg+xml"]');
+  if (svgFavicon) {
+    if (themeId === 'standard') {
+      svgFavicon.setAttribute('href', './favicon.svg');
+    } else {
+      const encodedColor = encodeURIComponent(palette.primary);
+      svgFavicon.setAttribute(
+        'href',
+        `data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 rx=%2218%22 fill=%22${encodedColor}%22/><path d=%22M28 30H72L30 70H72%22 fill=%22none%22 stroke=%22%23ffffff%22 stroke-width=%2210%22 stroke-linecap=%22round%22 stroke-linejoin=%22round%22/></svg>`
+      );
+    }
   }
 
   if (options?.persist !== false) {

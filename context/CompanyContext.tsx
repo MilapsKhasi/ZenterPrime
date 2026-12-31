@@ -51,10 +51,12 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const { currentUserId, isDeviceVerified } = useDeviceVerification();
   const [activeCompany, setActiveCompany] = useState<Company | null>(null);
   const [loading, setLoading] = useState(true);
+  const [resolvedForUserId, setResolvedForUserId] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     if (!currentUserId || !isDeviceVerified) {
       setActiveCompany(null);
+      setResolvedForUserId(null);
       if (!currentUserId) {
         saveCompanyToStorage(null);
       }
@@ -262,6 +264,7 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
         console.error("Context refresh error:", err);
       }
     } finally {
+      setResolvedForUserId(currentUserId);
       setLoading(false);
     }
   }, [currentUserId, isDeviceVerified]);
@@ -359,8 +362,11 @@ export const CompanyProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
   }, [activeCompany?.id, isDeviceVerified]);
 
+  const effectiveLoading =
+    loading || (Boolean(currentUserId && isDeviceVerified) && resolvedForUserId !== currentUserId);
+
   return (
-    <CompanyContext.Provider value={{ activeCompany, loading, setCompany, refresh }}>
+    <CompanyContext.Provider value={{ activeCompany, loading: effectiveLoading, setCompany, refresh }}>
       {children}
     </CompanyContext.Provider>
   );

@@ -191,7 +191,7 @@ export const DeviceVerificationGate: React.FC<{ children: React.ReactNode }> = (
         setIsSubmitting(false);
         setHoldGateForAnimation(false);
         setPinBtnPhase('idle');
-        navigate('/companies', { replace: true });
+        navigate('/', { replace: true });
       }, 1300);
 
       animTimersRef.current.push(toRedirectTimer);

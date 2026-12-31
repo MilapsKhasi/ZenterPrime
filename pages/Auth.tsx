@@ -341,7 +341,7 @@ const Auth = () => {
           setPinStepToken(null);
           setLoading(false);
           setPinBtnPhase('idle');
-          navigate('/companies', { replace: true });
+          navigate('/', { replace: true });
         }, 1300);
         pinAnimTimersRef.current.push(toNav);
       }, waitSlideIn);
@@ -463,7 +463,7 @@ const Auth = () => {
         });
       }
 
-      navigate('/companies');
+      navigate('/', { replace: true });
     } catch (err: any) {
       const rawMsg = String(err?.message || 'Authentication failed.');
       let msg = rawMsg;
@@ -609,7 +609,7 @@ const Auth = () => {
         });
       }
 
-      navigate('/companies');
+      navigate('/', { replace: true });
     } catch (err: any) {
       const rawMsg = String(err?.message || 'Failed to initialize account.');
       let msg = rawMsg;

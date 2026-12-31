@@ -53,15 +53,21 @@ const RestrictedModuleRoute: React.FC<{ feature: EntitlementKey; children: React
   return <>{children}</>;
 };
 
+// Ensures startup splash plays strictly once per initial application startup
+let hasPlayedStartupSplash = false;
+
 const AppContent = () => {
   const [session, setSession] = useState<any>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [dbError, setDbError] = useState<string | null>(null);
-  const [splashDone, setSplashDone] = useState(false);
-  const handleSplashComplete = useCallback(() => setSplashDone(true), []);
+  const [splashDone, setSplashDone] = useState(() => hasPlayedStartupSplash);
+  const handleSplashComplete = useCallback(() => {
+    hasPlayedStartupSplash = true;
+    setSplashDone(true);
+  }, []);
   
   const { activeCompany, loading: companyLoading } = useCompany();
-  const { isDeviceVerified, isCheckingDevice } = useDeviceVerification();
+  const { isDeviceVerified, isCheckingDevice, currentUserId } = useDeviceVerification();
   const location = useLocation();
   const desktopMode = isElectron();
 
@@ -177,8 +183,11 @@ const AppContent = () => {
   }, []);
 
   const authenticated = !!session;
+  const sessionUserId = session?.user?.id ?? null;
+  const isDeviceAligned = !authenticated || currentUserId === sessionUserId;
   const isBootLoading =
-    authLoading || (authenticated && (isCheckingDevice || (isDeviceVerified && companyLoading)));
+    authLoading ||
+    (authenticated && (!isDeviceAligned || isCheckingDevice || (isDeviceVerified && companyLoading)));
 
   const splashOverlay = !splashDone ? (
     <SplashScreen isAppReady={!isBootLoading} onComplete={handleSplashComplete} />
@@ -276,8 +285,8 @@ const AppContent = () => {
       )}
       <div className={showStandaloneDesktopBar ? 'flex-1 min-h-0 overflow-y-auto' : undefined}>
       <Routes>
-        <Route path="/login" element={<Auth />} />
-        <Route path="/setup" element={<Auth />} />
+        <Route path="/login" element={authenticated ? <Navigate to="/" replace /> : <Auth />} />
+        <Route path="/setup" element={authenticated ? <Navigate to="/" replace /> : <Auth />} />
         <Route 
           path="/companies" 
           element={
