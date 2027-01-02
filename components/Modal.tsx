@@ -54,6 +54,18 @@ const Modal: React.FC<ModalProps> = ({
   const hasFocusedRef = useRef(false);
   const onCloseRef = useRef(onClose);
   const [showCloseWarning, setShowCloseWarning] = useState(false);
+  const [isRendered, setIsRendered] = useState(isOpen);
+
+  useEffect(() => {
+    if (isOpen) {
+      setIsRendered(true);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setIsRendered(false);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [isOpen]);
 
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -182,7 +194,7 @@ const Modal: React.FC<ModalProps> = ({
     };
   }, [showCloseWarning, modalId]);
 
-  if (!isOpen) return null;
+  if (!isRendered) return null;
 
   const stackIndex = Math.max(0, modalStack.indexOf(modalId));
   const baseZIndex = 1000 + stackIndex * 20;
@@ -195,7 +207,7 @@ const Modal: React.FC<ModalProps> = ({
     >
       {/* Backdrop - Outside clicks strictly disabled */}
       <div 
-        className="fixed inset-0 bg-slate-900/60 dark:bg-slate-950/80" 
+        className={`fixed inset-0 bg-slate-900/60 dark:bg-slate-950/80 ${isOpen ? 'zp-backdrop-enter' : 'zp-backdrop-exit'}`}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
@@ -203,7 +215,7 @@ const Modal: React.FC<ModalProps> = ({
       />
       <div 
         ref={modalRef}
-        className={`relative bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 w-full ${maxWidth} flex flex-col overflow-hidden max-h-[90vh] z-10`}
+        className={`relative bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-800 w-full ${maxWidth} flex flex-col overflow-hidden max-h-[90vh] z-10 ${isOpen ? 'zp-modal-enter' : 'zp-modal-exit'}`}
       >
         <div className="flex items-center justify-between px-6 py-4 bg-white dark:bg-slate-900 shrink-0 border-b border-slate-200 dark:border-slate-800 z-10">
           <h3 
@@ -216,7 +228,7 @@ const Modal: React.FC<ModalProps> = ({
             type="button" 
             aria-label="Close"
             onClick={handleCloseAttempt} 
-            className="p-1 text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300 transition-none cursor-pointer"
+            className="p-1 text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
@@ -229,10 +241,10 @@ const Modal: React.FC<ModalProps> = ({
       {/* Draft Loss Confirmation Warning Dialog */}
       {showCloseWarning && (
         <div 
-          className="fixed inset-0 flex items-center justify-center p-4 bg-slate-950/70"
+          className="fixed inset-0 flex items-center justify-center p-4 bg-slate-950/70 zp-backdrop-enter"
           style={{ zIndex: warningZIndex }}
         >
-          <div className="bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 p-6 max-w-md w-full flex flex-col items-center text-center">
+          <div className="bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 p-6 max-w-md w-full flex flex-col items-center text-center zp-modal-enter">
             <div className="p-3 bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 mb-4">
               <AlertTriangle className="w-8 h-8" />
             </div>

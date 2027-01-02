@@ -36,6 +36,18 @@ const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({ isOpen, onClose }
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState<SearchResult[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [isRendered, setIsRendered] = useState(isOpen);
+
+  useEffect(() => {
+    if (isOpen) {
+      setIsRendered(true);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setIsRendered(false);
+    }, 145);
+    return () => window.clearTimeout(timer);
+  }, [isOpen]);
 
   // Focus input when modal opens
   useEffect(() => {
@@ -299,12 +311,19 @@ const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({ isOpen, onClose }
     });
   };
 
-  if (!isOpen) return null;
+  if (!isRendered) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div
+      className={`fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm ${
+        isOpen ? 'zp-backdrop-enter' : 'zp-backdrop-exit'
+      }`}
+      onClick={onClose}
+    >
       <div 
-        className="w-full max-w-2xl bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col"
+        className={`w-full max-w-2xl bg-white dark:bg-slate-900 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col ${
+          isOpen ? 'zp-modal-enter' : 'zp-modal-exit'
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Search Header */}

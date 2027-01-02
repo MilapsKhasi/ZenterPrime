@@ -18,8 +18,20 @@ export const NewVoucherDropdown: React.FC<NewVoucherDropdownProps> = ({
   className = ""
 }) => {
   const [isOpen, setIsOpen] = useState(false);
+  const [isRendered, setIsRendered] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const { isReadOnly } = useLicense();
+
+  useEffect(() => {
+    if (isOpen) {
+      setIsRendered(true);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setIsRendered(false);
+    }, 135);
+    return () => window.clearTimeout(timer);
+  }, [isOpen]);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -49,7 +61,7 @@ export const NewVoucherDropdown: React.FC<NewVoucherDropdownProps> = ({
         onClick={() => { if (!isReadOnly) setIsOpen(!isOpen); }}
         title={isReadOnly ? 'Evaluation Expired - Read Only Mode' : 'New Transaction'}
         style={{ height: '40px' }}
-        className={`px-3.5 font-medium text-xs rounded capitalize flex items-center justify-between gap-1.5 shadow-sm transition-none h-10 ${
+        className={`px-3.5 font-medium text-xs rounded capitalize flex items-center justify-between gap-1.5 shadow-sm h-10 ${
           isReadOnly
             ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 cursor-not-allowed border border-slate-300 dark:border-slate-700'
             : 'bg-primary text-white hover:bg-primary-dark cursor-pointer'
@@ -60,8 +72,12 @@ export const NewVoucherDropdown: React.FC<NewVoucherDropdownProps> = ({
         <ChevronDown className={`w-3.5 h-3.5 transition-transform duration-150 ${isOpen ? 'rotate-180' : ''}`} />
       </button>
 
-      {isOpen && !isReadOnly && (
-        <div className="absolute right-0 mt-1.5 w-48 sm:w-52 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-xl py-1 z-50 text-xs">
+      {isRendered && !isReadOnly && (
+        <div
+          className={`absolute right-0 mt-1.5 w-48 sm:w-52 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-xl py-1 z-50 text-xs ${
+            isOpen ? 'zp-popover-enter' : 'zp-popover-exit'
+          }`}
+        >
           <button
             type="button"
             onClick={() => { setIsOpen(false); onSelectSalesInvoice(); }}

@@ -66,8 +66,11 @@
   --shadow-lg: 0 10px 24px rgba(15, 23, 42, .09);
 
   --focus-ring: 0 0 0 3px var(--accent-soft);
-  --transition-fast: 150ms ease;
-  --transition-normal: 220ms ease;
+  --transition-fast: 150ms cubic-bezier(0.22, 1, 0.36, 1);
+  --transition-normal: 210ms cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-out-quint: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out-fast: cubic-bezier(0.4, 0, 0.2, 1);
 
   --control-height-sm: 32px;
   --control-height: 38px;
@@ -225,10 +228,6 @@ body {
 }
 *, ::before, ::after {
   font-family: 'Ubuntu', sans-serif !important;
-  animation-duration: 0.001ms !important;
-  animation-delay: 0s !important;
-  transition-duration: 0.001ms !important;
-  transition-delay: 0s !important;
 }
 /* Allow spinner to spin during async operations */
 .animate-spin {
@@ -1478,6 +1477,466 @@ input.zp-pin-input {
 .zp-font-sample * {
   font-family: var(--sample-font, 'Ubuntu', sans-serif) !important;
 }
+
+/* =========================================
+   INTERACTIVE MOTION SYSTEM (FAST & SUBTLE)
+   ========================================= */
+
+/* 1. Sidebar Per-Tab Clipped Directional Primary Fill (No Shadow) */
+@keyframes zpTabFillInFromTop {
+  0% {
+    transform: translate3d(0, -102%, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes zpTabFillOutToBottom {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, 102%, 0);
+  }
+}
+
+@keyframes zpTabFillInFromBottom {
+  0% {
+    transform: translate3d(0, 102%, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes zpTabFillOutToTop {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, -102%, 0);
+  }
+}
+
+.zp-sidebar-tab-fill {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  background-color: var(--color-primary);
+  box-shadow: none;
+  will-change: transform;
+}
+
+.zp-sidebar-fill-in-down {
+  animation: zpTabFillInFromTop 210ms var(--ease-out-quint) both;
+}
+
+.zp-sidebar-fill-out-down {
+  animation: zpTabFillOutToBottom 200ms var(--ease-out-quint) both;
+}
+
+.zp-sidebar-fill-in-up {
+  animation: zpTabFillInFromBottom 210ms var(--ease-out-quint) both;
+}
+
+.zp-sidebar-fill-out-up {
+  animation: zpTabFillOutToTop 200ms var(--ease-out-quint) both;
+}
+
+.zp-sidebar-item {
+  position: relative;
+  overflow: hidden;
+  box-shadow: none;
+  transition:
+    color 160ms var(--ease-out-quint),
+    background-color 140ms var(--ease-out-quint);
+}
+
+.zp-sidebar-item .zp-sidebar-icon {
+  transition:
+    color 160ms var(--ease-out-quint),
+    transform 150ms var(--ease-out-quint);
+}
+
+.zp-sidebar-item:not([data-active="true"]):hover .zp-sidebar-icon {
+  transform: translateX(1.5px) scale(1.06);
+}
+
+/* 2. Company Selector Morph Dropdown (Open + Exact Reverse Close) */
+@keyframes zpCompanyMorphOpen {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(0.86, 0.32);
+    border-radius: 4px;
+    clip-path: inset(0 12% 76% 0 round 4px);
+    filter: blur(2px);
+  }
+  42% {
+    opacity: 1;
+    filter: blur(0px);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1, 1);
+    border-radius: 8px;
+    clip-path: inset(0 0% 0% 0 round 8px);
+    filter: blur(0px);
+  }
+}
+
+@keyframes zpCompanyMorphClose {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1, 1);
+    border-radius: 8px;
+    clip-path: inset(0 0% 0% 0 round 8px);
+    filter: blur(0px);
+  }
+  58% {
+    opacity: 0.72;
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(0.86, 0.32);
+    border-radius: 4px;
+    clip-path: inset(0 12% 76% 0 round 4px);
+    filter: blur(1.5px);
+  }
+}
+
+@keyframes zpCompanyItemIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -5px, 0) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes zpCompanyItemOut {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+  }
+}
+
+.zp-company-trigger {
+  transition:
+    background-color 150ms var(--ease-out-quint),
+    box-shadow 180ms var(--ease-out-quint),
+    scale 120ms var(--ease-out-quint);
+}
+
+.zp-company-trigger[aria-expanded="true"] {
+  background-color: var(--header-pill-hover);
+  box-shadow: 0 0 0 2px rgb(var(--color-primary-rgb, 67 56 202) / 0.22);
+}
+
+.zp-company-dropdown {
+  transform-origin: top left;
+  will-change: transform, opacity, clip-path;
+}
+
+.zp-company-dropdown-open {
+  animation: zpCompanyMorphOpen 225ms var(--ease-out-expo) both;
+}
+
+.zp-company-dropdown-close {
+  animation: zpCompanyMorphClose 175ms var(--ease-in-out-fast) both;
+  pointer-events: none;
+}
+
+.zp-company-dropdown-open .zp-company-dropdown-item {
+  animation: zpCompanyItemIn 185ms var(--ease-out-expo) both;
+  animation-delay: calc(var(--item-idx, 0) * 18ms);
+}
+
+.zp-company-dropdown-close .zp-company-dropdown-item {
+  animation: zpCompanyItemOut 120ms var(--ease-in-out-fast) both;
+}
+
+/* 3. Route / Page Directional Content Entrance */
+@keyframes zpPageEnter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 5px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes zpPageEnterDown {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes zpPageEnterUp {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -8px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.zp-page-enter {
+  animation: zpPageEnter 165ms var(--ease-out-quint) both;
+}
+
+.zp-page-enter-down {
+  animation: zpPageEnterDown 180ms var(--ease-out-quint) both;
+}
+
+.zp-page-enter-up {
+  animation: zpPageEnterUp 180ms var(--ease-out-quint) both;
+}
+
+/* 4. Fast Overlays, Modals, Side Panels & Popovers (Open + Reverse Close) */
+@keyframes zpFadeIn {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+
+@keyframes zpFadeOut {
+  0% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+@keyframes zpModalIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.965);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes zpModalOut {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.965);
+  }
+}
+
+@keyframes zpSidePanelIn {
+  0% {
+    opacity: 0.7;
+    transform: translate3d(28px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes zpSidePanelOut {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(28px, 0, 0);
+  }
+}
+
+@keyframes zpPopoverIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -6px, 0) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes zpPopoverOut {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -5px, 0) scale(0.95);
+  }
+}
+
+.animate-fadeIn,
+.zp-backdrop-enter {
+  animation: zpFadeIn 150ms ease-out both;
+}
+
+.zp-backdrop-exit {
+  animation: zpFadeOut 135ms ease-in both;
+  pointer-events: none;
+}
+
+.zp-modal-enter {
+  animation: zpModalIn 185ms var(--ease-out-expo) both;
+}
+
+.zp-modal-exit {
+  animation: zpModalOut 140ms var(--ease-in-out-fast) both;
+  pointer-events: none;
+}
+
+.zp-sidepanel-enter {
+  animation: zpSidePanelIn 200ms var(--ease-out-expo) both;
+}
+
+.zp-sidepanel-exit {
+  animation: zpSidePanelOut 150ms var(--ease-in-out-fast) both;
+  pointer-events: none;
+}
+
+.zp-popover-enter {
+  transform-origin: top right;
+  animation: zpPopoverIn 160ms var(--ease-out-expo) both;
+}
+
+.zp-popover-exit {
+  transform-origin: top right;
+  animation: zpPopoverOut 130ms var(--ease-in-out-fast) both;
+  pointer-events: none;
+}
+
+.animate-in.fade-in {
+  animation: zpFadeIn 145ms ease-out both;
+}
+
+.animate-in.zoom-in-95 {
+  animation: zpModalIn 160ms var(--ease-out-expo) both;
+}
+
+/* 5. App-Wide Subtle & Fast Micro-Interactions */
+button:not(:disabled):not(.transition-none),
+a:not(.transition-none),
+[role="button"]:not([aria-disabled="true"]):not(.transition-none),
+[role="menuitem"]:not(.transition-none) {
+  transition-property: color, background-color, border-color, box-shadow, opacity, scale, transform;
+  transition-duration: 145ms;
+  transition-timing-function: var(--ease-out-quint);
+}
+
+button:not(:disabled):not(.transition-none):not(.zp-no-press):active,
+[role="button"]:not([aria-disabled="true"]):not(.transition-none):not(.zp-no-press):active {
+  scale: 0.975;
+}
+
+.zp-header-action {
+  transition:
+    background-color 140ms var(--ease-out-quint),
+    border-color 140ms var(--ease-out-quint),
+    color 140ms var(--ease-out-quint),
+    box-shadow 150ms var(--ease-out-quint),
+    scale 110ms var(--ease-out-quint);
+}
+
+.zp-header-action:not(:disabled):hover svg {
+  transform: scale(1.08);
+  transition: transform 145ms var(--ease-out-quint);
+}
+
+.zp-header-action svg {
+  transition: transform 145ms var(--ease-out-quint);
+}
+
+.zp-header-action:not(:disabled):active {
+  scale: 0.93;
+}
+
+/* Crisp form control focus & hover feedback */
+input:not(.transition-none),
+select:not(.transition-none),
+textarea:not(.transition-none) {
+  transition:
+    border-color 140ms ease-out,
+    background-color 140ms ease-out,
+    box-shadow 150ms ease-out,
+    color 140ms ease-out;
+}
+
+/* Smooth table row hover response without interfering with transaction row choreography */
+tbody tr:not(.tx-row-deleting):not(.tx-row-added):not(.tx-row-shift-down):not(.tx-row-shift-up),
+tbody tr:not(.tx-row-deleting) > td {
+  transition: background-color 120ms ease-out, color 120ms ease-out;
+}
+
+/* Respect user reduced-motion preferences */
+@media (prefers-reduced-motion: reduce) {
+  .zp-sidebar-item,
+  .zp-sidebar-item .zp-sidebar-icon,
+  .zp-company-trigger,
+  .zp-header-action,
+  .zp-header-action svg,
+  button,
+  a,
+  input,
+  select,
+  textarea,
+  tbody tr,
+  tbody tr > td {
+    transition-duration: 0.01ms !important;
+  }
+
+  .zp-sidebar-fill-in-down,
+  .zp-sidebar-fill-out-down,
+  .zp-sidebar-fill-in-up,
+  .zp-sidebar-fill-out-up,
+  .zp-company-dropdown-open,
+  .zp-company-dropdown-close,
+  .zp-company-dropdown-open .zp-company-dropdown-item,
+  .zp-company-dropdown-close .zp-company-dropdown-item,
+  .zp-page-enter,
+  .zp-page-enter-down,
+  .zp-page-enter-up,
+  .zp-backdrop-enter,
+  .zp-backdrop-exit,
+  .zp-modal-enter,
+  .zp-modal-exit,
+  .zp-sidepanel-enter,
+  .zp-sidepanel-exit,
+  .zp-popover-enter,
+  .zp-popover-exit,
+  .animate-fadeIn,
+  .animate-in.fade-in,
+  .animate-in.zoom-in-95 {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+  }
+
+  button:active,
+  [role="button"]:active {
+    scale: none !important;
+  }
+}
+
 
 
 

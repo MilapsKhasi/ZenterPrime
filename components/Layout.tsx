@@ -1,5 +1,5 @@
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { Outlet, useNavigate, useLocation, Link } from 'react-router-dom';
 import { LayoutDashboard, Users, UserSquare2, BadgeIndianRupee, Package, BarChart3, Settings as SettingsIcon, ShoppingCart, ReceiptText, Percent, BookOpen, ChevronDown, Building2, Menu, LogOut, Edit, Trash2, Save, Plus, ShieldCheck, AlertTriangle, MonitorPlay, Wallet, Contact, FileText, ArrowDownCircle, ArrowUpCircle, ArrowDown, ArrowUp, FolderPlus, Building, Crown, Lock, Search, FileSpreadsheet, Truck, Sun, Moon, Download, Clock } from 'lucide-react';
 import { supabase, getAuthUser } from '../lib/supabase';
@@ -26,7 +26,37 @@ const Layout = () => {
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [workspaces, setWorkspaces] = useState<any[]>([]);
   const [showWorkspaceMenu, setShowWorkspaceMenu] = useState(false);
+  const [isWorkspaceMenuMounted, setIsWorkspaceMenuMounted] = useState(false);
+  const workspaceMenuCloseTimerRef = useRef<number | null>(null);
   const workspaceMenuRef = useRef<HTMLDivElement>(null);
+
+  const openWorkspaceMenu = useCallback(() => {
+    if (workspaceMenuCloseTimerRef.current !== null) {
+      window.clearTimeout(workspaceMenuCloseTimerRef.current);
+      workspaceMenuCloseTimerRef.current = null;
+    }
+    setIsWorkspaceMenuMounted(true);
+    setShowWorkspaceMenu(true);
+  }, []);
+
+  const closeWorkspaceMenu = useCallback(() => {
+    setShowWorkspaceMenu(false);
+    if (workspaceMenuCloseTimerRef.current !== null) {
+      window.clearTimeout(workspaceMenuCloseTimerRef.current);
+    }
+    workspaceMenuCloseTimerRef.current = window.setTimeout(() => {
+      setIsWorkspaceMenuMounted(false);
+      workspaceMenuCloseTimerRef.current = null;
+    }, 185);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (workspaceMenuCloseTimerRef.current !== null) {
+        window.clearTimeout(workspaceMenuCloseTimerRef.current);
+      }
+    };
+  }, []);
   const [isCreateNewModalOpen, setIsCreateNewModalOpen] = useState(false);
   const [quickCreateType, setQuickCreateType] = useState<string | null>(null);
   const [isGlobalSearchOpen, setIsGlobalSearchOpen] = useState(false);
@@ -208,18 +238,20 @@ const Layout = () => {
       if (e.key === 'Escape') {
         if (isGlobalSearchOpen) setIsGlobalSearchOpen(false);
         if (isMobileMenuOpen) setIsMobileMenuOpen(false);
-        if (showWorkspaceMenu) setShowWorkspaceMenu(false);
+        if (showWorkspaceMenu) closeWorkspaceMenu();
       }
     };
 
     window.addEventListener('keydown', handleGlobalShortcuts, true);
     return () => window.removeEventListener('keydown', handleGlobalShortcuts, true);
-  }, [isGlobalSearchOpen, isCreateNewModalOpen, isMobileMenuOpen, showWorkspaceMenu]);
+  }, [isGlobalSearchOpen, isCreateNewModalOpen, isMobileMenuOpen, showWorkspaceMenu, closeWorkspaceMenu]);
 
   // Close mobile menu on route change
   useEffect(() => {
     setIsMobileMenuOpen(false);
-    setShowWorkspaceMenu(false);
+    if (showWorkspaceMenu || isWorkspaceMenuMounted) {
+      closeWorkspaceMenu();
+    }
   }, [location.pathname]);
 
   // Close company selector dropdown on outside click
@@ -227,12 +259,12 @@ const Layout = () => {
     if (!showWorkspaceMenu) return;
     const handleClickOutside = (event: MouseEvent) => {
       if (workspaceMenuRef.current && !workspaceMenuRef.current.contains(event.target as Node)) {
-        setShowWorkspaceMenu(false);
+        closeWorkspaceMenu();
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
-  }, [showWorkspaceMenu]);
+  }, [showWorkspaceMenu, closeWorkspaceMenu]);
 
   // Edit/Create Workspace States
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
@@ -281,7 +313,7 @@ const Layout = () => {
 
   const handleSwitchWorkspace = async (ws: any) => {
     await setCompany(ws);
-    setShowWorkspaceMenu(false);
+    closeWorkspaceMenu();
     navigate('/', { replace: true });
   };
 
@@ -293,7 +325,7 @@ const Layout = () => {
     setEditingWs(null);
     setWsFormData({ name: '', gstin: '', address: '' });
     setIsEditModalOpen(true);
-    setShowWorkspaceMenu(false);
+    closeWorkspaceMenu();
   };
 
   const openEditWs = (e: React.MouseEvent, ws: any) => {
@@ -301,13 +333,13 @@ const Layout = () => {
     setEditingWs(ws);
     setWsFormData({ name: ws.name, gstin: ws.gstin || '', address: ws.address || '' });
     setIsEditModalOpen(true);
-    setShowWorkspaceMenu(false);
+    closeWorkspaceMenu();
   };
 
   const openDeleteWs = (e: React.MouseEvent, ws: any) => {
     e.stopPropagation();
     setDeleteConfirm({ isOpen: true, ws });
-    setShowWorkspaceMenu(false);
+    closeWorkspaceMenu();
   };
 
   const handleSaveWorkspace = async (e: React.FormEvent) => {
@@ -380,7 +412,7 @@ const Layout = () => {
     edition: ''
   });
 
-  const menuGroups = [
+  const menuGroups = useMemo(() => [
     {
       groupName: '',
       items: [
@@ -425,7 +457,63 @@ const Layout = () => {
         { icon: BarChart3, label: 'Reports', path: '/reports' },
       ]
     }
-  ];
+  ], []);
+
+  const orderedSidebarPaths = useMemo(
+    () => menuGroups.flatMap((group) => group.items.map((item) => item.path)),
+    [menuGroups]
+  );
+
+  // Per-tab directional slide-out / slide-in state along the Y axis
+  const prevRoutePathRef = useRef<string>(location.pathname);
+  const navSlideTickRef = useRef<number>(0);
+  const leavingTabTimerRef = useRef<number | null>(null);
+  const [navDirection, setNavDirection] = useState<'up' | 'down' | 'none'>('none');
+  const [navSlideTick, setNavSlideTick] = useState(0);
+  const [leavingTab, setLeavingTab] = useState<{
+    path: string;
+    direction: 'up' | 'down';
+    tick: number;
+  } | null>(null);
+
+  useLayoutEffect(() => {
+    const prevPath = prevRoutePathRef.current;
+    if (prevPath === location.pathname) return;
+
+    const prevIdx = orderedSidebarPaths.indexOf(prevPath);
+    const nextIdx = orderedSidebarPaths.indexOf(location.pathname);
+    const nextTick = navSlideTickRef.current + 1;
+    navSlideTickRef.current = nextTick;
+
+    if (prevIdx !== -1 && nextIdx !== -1 && prevIdx !== nextIdx) {
+      const direction: 'up' | 'down' = nextIdx > prevIdx ? 'down' : 'up';
+      setNavDirection(direction);
+      setNavSlideTick(nextTick);
+      setLeavingTab({ path: prevPath, direction, tick: nextTick });
+
+      if (leavingTabTimerRef.current !== null) {
+        window.clearTimeout(leavingTabTimerRef.current);
+      }
+      leavingTabTimerRef.current = window.setTimeout(() => {
+        setLeavingTab(null);
+        leavingTabTimerRef.current = null;
+      }, 220);
+    } else {
+      setNavDirection('none');
+      setNavSlideTick(nextTick);
+      setLeavingTab(null);
+    }
+
+    prevRoutePathRef.current = location.pathname;
+  }, [location.pathname, orderedSidebarPaths]);
+
+  useEffect(() => {
+    return () => {
+      if (leavingTabTimerRef.current !== null) {
+        window.clearTimeout(leavingTabTimerRef.current);
+      }
+    };
+  }, []);
 
   const desktopMode = isElectron();
 
@@ -461,52 +549,57 @@ const Layout = () => {
               <button
                 type="button"
                 onClick={async () => {
-                  const nextOpen = !showWorkspaceMenu;
-                  setShowWorkspaceMenu(nextOpen);
-                  if (nextOpen) {
+                  if (showWorkspaceMenu) {
+                    closeWorkspaceMenu();
+                  } else {
+                    openWorkspaceMenu();
                     await loadWorkspaces();
                   }
                 }}
                 aria-expanded={showWorkspaceMenu}
                 aria-haspopup="menu"
-                className="h-[34px] max-w-full px-3 zp-header-pill text-[#111827] dark:text-slate-100 rounded-[4px] flex items-center gap-2 transition-colors border-none cursor-pointer"
+                className="zp-company-trigger h-[34px] max-w-full px-3 zp-header-pill text-[#111827] dark:text-slate-100 rounded-[4px] flex items-center gap-2 border-none cursor-pointer"
                 title={activeCompany?.name ? `Company: ${activeCompany.name}` : 'Select Company'}
                 aria-label="Company Selector"
               >
-                <Building2 className="w-4 h-4 text-primary dark:text-[var(--primary-on-dark)] stroke-[1.75] shrink-0" />
+                <Building2 className="w-4 h-4 text-primary dark:text-[var(--primary-on-dark)] stroke-[1.75] shrink-0 transition-transform duration-150" />
                 <span className="text-[13px] font-medium truncate">
                   {activeCompany?.name || 'Select Company'}
                 </span>
                 <ChevronDown
-                  className={`w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0 transition-transform duration-150 ${
+                  className={`w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0 transition-transform duration-200 ease-out ${
                     showWorkspaceMenu ? 'rotate-180' : ''
                   }`}
                 />
               </button>
 
-              {showWorkspaceMenu && (
+              {isWorkspaceMenuMounted && (
                 <div
                   role="menu"
-                  className="absolute top-full left-0 mt-1.5 min-w-full w-72 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-[6px] shadow-xl overflow-hidden z-[9999]"
+                  data-state={showWorkspaceMenu ? 'open' : 'closed'}
+                  className={`zp-company-dropdown ${
+                    showWorkspaceMenu ? 'zp-company-dropdown-open' : 'zp-company-dropdown-close'
+                  } absolute top-full left-0 mt-1.5 min-w-full w-72 bg-white dark:bg-slate-900 border border-slate-200/90 dark:border-slate-800 rounded-[8px] shadow-xl overflow-hidden z-[9999]`}
                 >
                   <div className="max-h-64 overflow-y-auto custom-scrollbar py-1">
                     {workspaces.length === 0 ? (
-                      <div className="px-3 py-3 text-center text-xs text-slate-400">
+                      <div className="zp-company-dropdown-item px-3 py-3 text-center text-xs text-slate-400">
                         No companies found.
                       </div>
                     ) : (
-                      workspaces.map((ws) => (
+                      workspaces.map((ws, wsIdx) => (
                         <div
                           key={ws.id}
                           role="menuitem"
-                          className={`w-full flex items-center justify-between px-3 py-2 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer group ${activeCompany?.id === ws.id ? 'zp-header-active' : ''}`}
+                          style={{ '--item-idx': Math.min(wsIdx, 6) } as React.CSSProperties}
+                          className={`zp-company-dropdown-item w-full flex items-center justify-between px-3 py-2 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer group ${activeCompany?.id === ws.id ? 'zp-header-active' : ''}`}
                           onClick={() => handleSwitchWorkspace(ws)}
                         >
                           <div className="flex items-center min-w-0 flex-1">
-                            <Building2 className={`w-3.5 h-3.5 mr-2 shrink-0 ${activeCompany?.id === ws.id ? 'text-primary dark:text-[var(--primary-on-dark)]' : 'text-slate-400'}`} />
+                            <Building2 className={`w-3.5 h-3.5 mr-2 shrink-0 transition-transform duration-150 group-hover:scale-110 ${activeCompany?.id === ws.id ? 'text-primary dark:text-[var(--primary-on-dark)]' : 'text-slate-400'}`} />
                             <span className={`truncate text-xs ${activeCompany?.id === ws.id ? 'font-semibold text-slate-900 dark:text-white' : 'text-slate-600 dark:text-slate-300'}`}>{ws.name}</span>
                           </div>
-                          <div className="flex items-center space-x-1 ml-2 opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                          <div className="flex items-center space-x-1 ml-2 opacity-0 group-hover:opacity-100 transition-opacity duration-150 shrink-0">
                             <button type="button" onClick={(e) => openEditWs(e, ws)} className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white dark:hover:bg-slate-700 rounded cursor-pointer" title="Edit Company"><Edit className="w-3 h-3" /></button>
                             <button type="button" onClick={(e) => openDeleteWs(e, ws)} className="p-1 text-slate-400 hover:text-red-600 dark:hover:text-red-400 hover:bg-white dark:hover:bg-slate-700 rounded cursor-pointer" title="Delete Company"><Trash2 className="w-3 h-3" /></button>
                           </div>
@@ -514,7 +607,10 @@ const Layout = () => {
                       ))
                     )}
                   </div>
-                  <div className="border-t border-slate-100 dark:border-slate-800 py-1 bg-slate-50/60 dark:bg-slate-900/60">
+                  <div
+                    style={{ '--item-idx': Math.min(workspaces.length + 1, 7) } as React.CSSProperties}
+                    className="zp-company-dropdown-item border-t border-slate-100 dark:border-slate-800 py-1 bg-slate-50/60 dark:bg-slate-900/60"
+                  >
                     <button
                       type="button"
                       onClick={isWorkspaceLimitReached ? undefined : handleOpenCreateWs}
@@ -547,7 +643,7 @@ const Layout = () => {
               <button
                 type="button"
                 onClick={() => setIsGlobalSearchOpen(true)}
-                className="w-[34px] h-[34px] zp-header-pill text-[#111827] dark:text-slate-100 rounded-[4px] flex items-center justify-center transition-colors border-none cursor-pointer"
+                className="zp-header-action w-[34px] h-[34px] zp-header-pill text-[#111827] dark:text-slate-100 rounded-[4px] flex items-center justify-center border-none cursor-pointer"
                 title="Global Search (Ctrl + K)"
                 aria-label="Global Search"
               >
@@ -572,7 +668,7 @@ const Layout = () => {
                     setSettingsInitialTab('license');
                     setIsSettingsModalOpen(true);
                   }}
-                  className={`h-[34px] px-2.5 rounded-[4px] font-medium text-[13px] flex items-center gap-1.5 whitespace-nowrap tabular-nums transition-colors border-none cursor-pointer shrink-0 ${
+                  className={`zp-header-action h-[34px] px-2.5 rounded-[4px] font-medium text-[13px] flex items-center gap-1.5 whitespace-nowrap tabular-nums border-none cursor-pointer shrink-0 ${
                     lifecycleState === 'trial' && !isExpired
                       ? 'zp-header-pill text-[#111827] dark:text-slate-100'
                       : 'bg-rose-100 hover:bg-rose-200/80 dark:bg-rose-950/60 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-300'
@@ -604,7 +700,7 @@ const Layout = () => {
                   verifyAction('Import Excel Data', () => setIsImportExcelOpen(true));
                 }
               }}
-              className={`h-[34px] w-[34px] rounded-[4px] font-medium flex items-center justify-center transition-colors shrink-0 ${
+              className={`zp-header-action h-[34px] w-[34px] rounded-[4px] font-medium flex items-center justify-center shrink-0 ${
                 isReadOnly
                   ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 border-none cursor-not-allowed'
                   : 'bg-[#0097b2] hover:bg-[#008299] border-none text-white cursor-pointer'
@@ -623,7 +719,7 @@ const Layout = () => {
             <button
               type="button"
               onClick={() => setIsExportDataOpen(true)}
-              className="h-[34px] w-[34px] rounded-[4px] flex items-center justify-center transition-colors zp-header-pill text-[#111827] dark:text-slate-100 border-none cursor-pointer shrink-0"
+              className="zp-header-action h-[34px] w-[34px] rounded-[4px] flex items-center justify-center zp-header-pill text-[#111827] dark:text-slate-100 border-none cursor-pointer shrink-0"
               title="Export Workspace Data (Excel, CSV, JSON)"
               aria-label="Export Data"
             >
@@ -642,7 +738,7 @@ const Layout = () => {
                   });
                 }
               }}
-              className={`h-[34px] w-[34px] rounded-[4px] flex items-center justify-center shrink-0 transition-colors ${
+              className={`zp-header-action h-[34px] w-[34px] rounded-[4px] flex items-center justify-center shrink-0 ${
                 isReadOnly
                   ? 'bg-slate-200 dark:bg-slate-800 text-slate-400 border border-slate-300 dark:border-slate-700 cursor-not-allowed'
                   : 'bg-white dark:bg-slate-900 text-[#111827] dark:text-white border border-primary dark:border-[var(--primary-on-dark)] hover:bg-[var(--header-active-bg)] dark:hover:bg-slate-800 cursor-pointer'
@@ -661,7 +757,7 @@ const Layout = () => {
             <button
               type="button"
               onClick={toggleTheme}
-              className="h-[34px] w-[34px] rounded-[4px] zp-header-pill text-[#111827] dark:text-slate-100 border-none transition-colors cursor-pointer flex items-center justify-center shrink-0"
+              className="zp-header-action h-[34px] w-[34px] rounded-[4px] zp-header-pill text-[#111827] dark:text-slate-100 border-none cursor-pointer flex items-center justify-center shrink-0"
               title={isDarkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
               aria-label="Toggle Theme"
             >
@@ -679,7 +775,7 @@ const Layout = () => {
                 setSettingsInitialTab('business');
                 setIsSettingsModalOpen(true);
               }}
-              className="h-[34px] w-[34px] rounded-[4px] zp-header-pill text-[#111827] dark:text-slate-100 border-none transition-colors cursor-pointer flex items-center justify-center shrink-0"
+              className="zp-header-action h-[34px] w-[34px] rounded-[4px] zp-header-pill text-[#111827] dark:text-slate-100 border-none cursor-pointer flex items-center justify-center shrink-0"
               title="Workspace Settings"
               aria-label="Workspace Settings"
             >
@@ -694,7 +790,7 @@ const Layout = () => {
         {/* Mobile Sidebar Overlay */}
         {isMobileMenuOpen && (
           <div
-            className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-[60] lg:hidden"
+            className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm z-[60] lg:hidden zp-backdrop-enter"
             onClick={() => setIsMobileMenuOpen(false)}
           />
         )}
@@ -704,10 +800,10 @@ const Layout = () => {
           fixed inset-y-0 left-0 z-[70] lg:relative lg:z-40 rounded-none
           ${isSidebarOpen ? 'w-64 translate-x-0' : 'w-16 -translate-x-full lg:translate-x-0'}
           ${isMobileMenuOpen ? 'translate-x-0 w-64' : ''}
-          bg-white dark:bg-slate-900 border-r border-slate-200/80 dark:border-slate-800 flex flex-col transition-all duration-300
+          bg-white dark:bg-slate-900 border-r border-slate-200/80 dark:border-slate-800 flex flex-col transition-all duration-200 ease-out
         `}>
           {/* Gateway of ZenterPrime Header */}
-          <div className={`bg-slate-50 dark:bg-slate-800/40 flex items-center justify-between transition-all duration-300 shrink-0 border-b border-slate-100 dark:border-slate-800 ${(isSidebarOpen || isMobileMenuOpen) ? 'px-4 py-2 h-10' : 'h-1.5 justify-center'}`}>
+          <div className={`bg-slate-50 dark:bg-slate-800/40 flex items-center justify-between transition-all duration-200 shrink-0 border-b border-slate-100 dark:border-slate-800 ${(isSidebarOpen || isMobileMenuOpen) ? 'px-4 py-2 h-10' : 'h-1.5 justify-center'}`}>
           {(isSidebarOpen || isMobileMenuOpen) && (
             <span className="text-slate-500 dark:text-slate-400 font-bold text-[10px] capitalize tracking-wide whitespace-nowrap">
               Quick Start
@@ -723,7 +819,7 @@ const Layout = () => {
           </button>
         </div>
 
-        <nav className="flex-1 overflow-y-auto py-2 px-2 space-y-2 custom-scrollbar">
+        <nav className="relative flex-1 overflow-y-auto py-2 px-2 space-y-2 custom-scrollbar">
           {menuGroups.map((group, gIdx) => (
             <div key={gIdx} className="space-y-0.5">
               {(isSidebarOpen || isMobileMenuOpen) && group.groupName && (
@@ -754,10 +850,10 @@ const Layout = () => {
                         });
                       }}
                       title={`${item.label} (${requiredEdition})`}
-                      className="w-full flex items-center justify-between px-3 py-2 rounded transition-colors text-slate-400 dark:text-slate-500 hover:bg-slate-100/70 dark:hover:bg-slate-800/50 group cursor-pointer"
+                      className="zp-sidebar-item w-full flex items-center justify-between px-3 py-2 rounded text-slate-400 dark:text-slate-500 hover:bg-slate-100/70 dark:hover:bg-slate-800/50 group cursor-pointer"
                     >
                       <div className="flex items-center min-w-0">
-                        <IconComponent className="w-4 h-4 shrink-0 text-slate-400 dark:text-slate-500" />
+                        <IconComponent className="zp-sidebar-icon w-4 h-4 shrink-0 text-slate-400 dark:text-slate-500" />
                         {(isSidebarOpen || isMobileMenuOpen) && (
                           <span className="ml-3 text-[13px] whitespace-nowrap truncate font-medium text-slate-400 dark:text-slate-500">
                             {item.label}
@@ -775,14 +871,44 @@ const Layout = () => {
                 }
 
                 const isActive = location.pathname === item.path;
+                const isLeaving = leavingTab?.path === item.path && !isActive;
+                const activeFillAnimClass =
+                  isActive && navSlideTick > 0 && navDirection === 'down'
+                    ? 'zp-sidebar-fill-in-down'
+                    : isActive && navSlideTick > 0 && navDirection === 'up'
+                    ? 'zp-sidebar-fill-in-up'
+                    : '';
+                const leavingFillAnimClass =
+                  isLeaving && leavingTab?.direction === 'down'
+                    ? 'zp-sidebar-fill-out-down'
+                    : isLeaving && leavingTab?.direction === 'up'
+                    ? 'zp-sidebar-fill-out-up'
+                    : '';
+
                 return (
                   <div
                     key={item.path || iIdx}
-                    className={`flex items-center justify-between px-2.5 py-1.5 rounded transition-colors group ${isActive
-                      ? 'bg-primary text-white font-bold shadow-xs'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100/80 dark:hover:bg-slate-800/60'
+                    data-active={isActive ? 'true' : 'false'}
+                    className={`zp-sidebar-item flex items-center justify-between px-2.5 py-1.5 rounded group ${
+                      isActive
+                        ? 'text-white font-bold'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100/80 dark:hover:bg-slate-800/60'
                     }`}
                   >
+                    {isActive && (
+                      <span
+                        key={`in-${item.path}-${navSlideTick}`}
+                        aria-hidden="true"
+                        className={`zp-sidebar-tab-fill ${activeFillAnimClass}`}
+                      />
+                    )}
+                    {isLeaving && leavingTab && (
+                      <span
+                        key={`out-${item.path}-${leavingTab.tick}`}
+                        aria-hidden="true"
+                        className={`zp-sidebar-tab-fill ${leavingFillAnimClass}`}
+                      />
+                    )}
                     <Link
                       to={item.path || '/'}
                       onClick={() => {
@@ -790,9 +916,9 @@ const Layout = () => {
                           setIsMobileMenuOpen(false);
                         }
                       }}
-                      className="flex items-center min-w-0 flex-1 py-0.5 mr-1"
+                      className="relative z-10 flex items-center min-w-0 flex-1 py-0.5 mr-1"
                     >
-                      <IconComponent className={`w-4 h-4 shrink-0 ${isActive ? 'text-white' : 'text-slate-400 dark:text-slate-500'}`} />
+                      <IconComponent className={`zp-sidebar-icon w-4 h-4 shrink-0 ${isActive ? 'text-white' : 'text-slate-400 dark:text-slate-500'}`} />
                       {(isSidebarOpen || isMobileMenuOpen) && (
                         <span className="ml-2.5 text-[13px] whitespace-nowrap capitalize truncate">{item.label}</span>
                       )}
@@ -808,7 +934,7 @@ const Layout = () => {
                         }}
                         title={`Create New ${item.label}`}
                         disabled={isReadOnly}
-                        className={`p-1 rounded transition-all shrink-0 flex items-center justify-center cursor-pointer ${
+                        className={`relative z-10 p-1 rounded transition-all shrink-0 flex items-center justify-center cursor-pointer ${
                           isActive
                             ? 'bg-white/20 hover:bg-white/35 text-white'
                             : 'text-slate-400 dark:text-slate-500 hover:text-primary dark:hover:text-primary-light hover:bg-slate-200/80 dark:hover:bg-slate-700/80'
@@ -829,8 +955,8 @@ const Layout = () => {
           <BackupReminderBanner />
 
           {isSettingsModalOpen && (
-            <div className="fixed inset-0 z-[200] flex items-center justify-center p-2 sm:p-5 bg-slate-900/60 backdrop-blur-sm animate-fadeIn">
-              <div className="w-full max-w-[1080px] h-[90vh] max-h-[760px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col">
+            <div className="fixed inset-0 z-[200] flex items-center justify-center p-2 sm:p-5 bg-slate-900/60 backdrop-blur-sm zp-backdrop-enter">
+              <div className="zp-modal-enter w-full max-w-[1080px] h-[90vh] max-h-[760px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col">
                 <Settings
                   initialTab={settingsInitialTab}
                   onClose={() => setIsSettingsModalOpen(false)}
@@ -867,7 +993,18 @@ const Layout = () => {
             }}
           />
           <main className="flex-1 overflow-y-auto p-3 sm:p-6 bg-[#F7F8FC] dark:bg-slate-950 rounded-none">
-            <Outlet />
+            <div
+              key={location.pathname}
+              className={`h-full min-h-full ${
+                navDirection === 'down'
+                  ? 'zp-page-enter-down'
+                  : navDirection === 'up'
+                  ? 'zp-page-enter-up'
+                  : 'zp-page-enter'
+              }`}
+            >
+              <Outlet />
+            </div>
           </main>
         </div>
       </div>

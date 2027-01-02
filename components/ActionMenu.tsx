@@ -24,9 +24,21 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
   buttonClassName = ''
 }) => {
   const [isOpen, setIsOpen] = useState(false);
+  const [isRendered, setIsRendered] = useState(false);
   const [position, setPosition] = useState<{ top: number; left: number }>({ top: 0, left: 0 });
   const buttonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      setIsRendered(true);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setIsRendered(false);
+    }, 135);
+    return () => window.clearTimeout(timer);
+  }, [isOpen]);
 
   const updatePosition = () => {
     if (!buttonRef.current) return;
@@ -120,16 +132,18 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
         <MoreVertical className="w-4 h-4" />
       </button>
 
-      {isOpen && typeof document !== 'undefined' && createPortal(
+      {isRendered && typeof document !== 'undefined' && createPortal(
         <>
-          <div
-            className="fixed inset-0 z-[9998] bg-transparent"
-            onClick={(e) => {
-              e.stopPropagation();
-              e.preventDefault();
-              setIsOpen(false);
-            }}
-          />
+          {isOpen && (
+            <div
+              className="fixed inset-0 z-[9998] bg-transparent"
+              onClick={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                setIsOpen(false);
+              }}
+            />
+          )}
           <div
             ref={menuRef}
             style={{
@@ -138,7 +152,9 @@ export const ActionMenu: React.FC<ActionMenuProps> = ({
               left: `${position.left}px`,
               zIndex: 9999
             }}
-            className="min-w-[175px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl py-1 text-xs font-medium text-slate-700 dark:text-slate-200 animate-in fade-in zoom-in-95 duration-100"
+            className={`min-w-[175px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-xl py-1 text-xs font-medium text-slate-700 dark:text-slate-200 ${
+              isOpen ? 'zp-popover-enter' : 'zp-popover-exit'
+            }`}
             onClick={(e) => e.stopPropagation()}
           >
             {visibleItems.map((item, idx) => (

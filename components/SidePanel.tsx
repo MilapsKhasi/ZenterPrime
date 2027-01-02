@@ -12,7 +12,19 @@ interface SidePanelProps {
 
 const SidePanel: React.FC<SidePanelProps> = ({ isOpen, onClose, title, children, width = 'max-w-xl' }) => {
   const [showCloseWarning, setShowCloseWarning] = useState(false);
+  const [isRendered, setIsRendered] = useState(isOpen);
   const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    if (isOpen) {
+      setIsRendered(true);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setIsRendered(false);
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [isOpen]);
 
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -68,19 +80,19 @@ const SidePanel: React.FC<SidePanelProps> = ({ isOpen, onClose, title, children,
     };
   }, [showCloseWarning]);
 
-  if (!isOpen) return null;
+  if (!isRendered) return null;
 
   return (
     <div className="fixed inset-0 z-[150]">
       {/* 30% Opacity Backdrop - Outside clicks disabled */}
       <div 
-        className="absolute inset-0 bg-slate-900/30 backdrop-blur-[1px]" 
+        className={`absolute inset-0 bg-slate-900/30 backdrop-blur-[1px] ${isOpen ? 'zp-backdrop-enter' : 'zp-backdrop-exit'}`}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
         }} 
       />
-      <div className={`absolute top-0 right-0 h-full bg-white dark:bg-slate-900 shadow-2xl flex flex-col ${width} w-full border-l border-slate-200 dark:border-slate-800`}>
+      <div className={`absolute top-0 right-0 h-full bg-white dark:bg-slate-900 shadow-2xl flex flex-col ${width} w-full border-l border-slate-200 dark:border-slate-800 ${isOpen ? 'zp-sidepanel-enter' : 'zp-sidepanel-exit'}`}>
         {/* Header - Compact */}
         <div className="flex items-center justify-between px-4 py-3 bg-slate-900 text-white shrink-0">
           <h3 className="text-xs font-medium uppercase tracking-widest">{title}</h3>
@@ -100,8 +112,8 @@ const SidePanel: React.FC<SidePanelProps> = ({ isOpen, onClose, title, children,
 
       {/* Confirmation Warning Dialog */}
       {showCloseWarning && (
-        <div className="fixed inset-0 z-[1100] flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-md">
-          <div className="bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-900/50 rounded-xl shadow-2xl p-6 max-w-md w-full flex flex-col items-center text-center">
+        <div className="fixed inset-0 z-[1100] flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-md zp-backdrop-enter">
+          <div className="bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-900/50 rounded-xl shadow-2xl p-6 max-w-md w-full flex flex-col items-center text-center zp-modal-enter">
             <div className="p-3 bg-amber-100 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 rounded-full mb-4">
               <AlertTriangle className="w-8 h-8" />
             </div>
